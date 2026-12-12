@@ -614,12 +614,15 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             .map { (c, _) -> WatchedGame(c.gameId, c.gameName, c.gameSlug ?: slugOf(c.gameName)) }
         val notCounting = prefs.notCounting
         val allEarned = prefs.allEarned
-        // Games owed time for a Twitch reward campaign today go first, whatever their drops say:
-        // the reward's minutes don't show in the inventory.
-        val rewards = RewardWatch.due(prefs, now).map { it.game }
-        return (rewards + (watched + inProgress)
-            .filter { (cooldown[key(it)] ?: 0L) < now && (notCounting[key(it)] ?: 0L) < now && (allEarned[key(it)] ?: 0L) < now })
-            .distinctBy { key(it) }
+        // Games owed time for a Twitch reward campaign are candidates whatever their drops say (the
+        // reward's minutes don't show in the inventory), but in their place in the user's order: a
+        // reward on game 23 mustn't jump ahead of drops on game 1 (Dec 2026: Fallout 76 over Tarkov).
+        val rewardKeys = RewardWatch.due(prefs, now).map { key(it.game) }.toSet()
+        val usable = (watched + inProgress)
+            .filter { (cooldown[key(it)] ?: 0L) < now && (notCounting[key(it)] ?: 0L) < now && (allEarned[key(it)] ?: 0L) < now }
+        val usableKeys = usable.map { key(it) }.toSet()
+        val watchedInOrder = prefs.watchedGames.filter { key(it) in rewardKeys || key(it) in usableKeys }
+        return (watchedInOrder + usable).distinctBy { key(it) }
     }
 
     /** Clears "not counting" and "all earned" marks that have expired, or whose game has open drops again. */
