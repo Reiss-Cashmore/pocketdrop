@@ -36,9 +36,11 @@ import java.util.Locale
 
 /** Everything earned: PocketDrop's own claims (kept on the phone) and the account's full reward list. */
 @Composable
-fun RewardsScreen(vm: MainViewModel) {
+fun RewardsScreen(vm: MainViewModel, onManage: () -> Unit) {
     val rewards by vm.rewards.collectAsStateWithLifecycle()
-    val claims by ClaimLog.entries.collectAsStateWithLifecycle()
+    val key = LocalAccount.current.key
+    val allClaims by ClaimLog.entries.collectAsStateWithLifecycle()
+    val claims = remember(allClaims, key) { allClaims.filter { it.account == key } }
     var showAll by rememberSaveable { mutableStateOf(false) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (System.currentTimeMillis() - vm.rewards.value.updatedAt > 5 * 60_000) vm.refreshRewards()
@@ -49,7 +51,9 @@ fun RewardsScreen(vm: MainViewModel) {
     val byMonth = remember(shown) { shown.groupBy { monthOf(it.lastAwardedAtMs) } }
 
     ScreenList(refreshing = rewards.loading, onRefresh = vm::refreshRewards) {
-        item(key = "header") { ScreenHeader("Rewards", "Everything you've earned", leading = { AppLogo(40.dp) }) }
+        item(key = "header") { ScreenHeader("Rewards", "Everything you've earned", leading = { AppLogo(40.dp) }) {
+                AccountChip(vm, allowAll = false, onManage = onManage)
+            } }
         item(key = "stats") {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Stat("Claimed by PocketDrop", claims.size, Modifier.weight(1f))

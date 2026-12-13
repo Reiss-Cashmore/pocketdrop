@@ -3,6 +3,8 @@
 package dev.dropspike.ui
 
 import android.Manifest
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -35,13 +37,17 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,12 +71,17 @@ private enum class Tab(val label: String, val icon: ImageVector) {
     Settings("Settings", Icons.Default.Settings),
 }
 
-/** Root: onboarding until signed in, then Home / Games / Rewards / Settings. */
+/** Root: onboarding until the first account is signed in, then Home / Games / Rewards / Settings. */
 @Composable
 fun PocketDropApp(vm: MainViewModel) {
-    val account by vm.account.collectAsStateWithLifecycle()
+    val current by vm.current.collectAsStateWithLifecycle()
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        if (account.login == null) OnboardingScreen(vm) else MainShell(vm)
+        val account = current
+        if (account == null) {
+            OnboardingScreen(vm)
+        } else {
+            CompositionLocalProvider(LocalAccount provides account) { MainShell(vm) }
+        }
     }
     // On-screen token mints (Settings → Advanced) show their WebView in a dialog.
     MintOverlay(vm)
@@ -80,38 +91,73 @@ fun PocketDropApp(vm: MainViewModel) {
 private fun MainShell(vm: MainViewModel) {
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     val haptics = rememberHaptics()
-    // Bottom bar on the folded phone, navigation rail when unfolded: chosen by window size.
-    NavigationSuiteScaffold(
-        navigationSuiteItems = {
-            Tab.entries.forEach { t ->
-                item(
-                    selected = tab == t,
-                    onClick = {
-                        if (tab != t) haptics.tick()
-                        tab = t
-                    },
-                    icon = { Icon(t.icon, contentDescription = null) },
-                    label = { Text(t.label) },
-                )
-            }
-        },
-    ) {
-        // Shared-axis style: the new tab rises in slightly as the old one fades out.
-        AnimatedContent(
-            targetState = tab,
-            transitionSpec = {
-                (fadeIn(tween(MotionTokens.MEDIUM, delayMillis = 60)) + slideInVertically(tween(MotionTokens.MEDIUM)) { it / 20 }) togetherWith
-                    fadeOut(tween(MotionTokens.SHORT - 60))
+    val accounts by vm.accounts.collectAsStateWithLifecycle()
+    val showAll by vm.showAll.collectAsStateWithLifecycle()
+    val login = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        vm.onLoginResult(it.resultCode == Activity.RESULT_OK)
+    }
+    val allView = showAll && accounts.size >= 2
+    // From one account's Home, Back returns to all accounts.
+    BackHandler(enabled = tab == Tab.Home && !allView && accounts.size >= 2) { vm.showAllAccounts() }
+
+    CompositionLocalProvider(LocalSignIn provides { key: String? -> login.launch(vm.signInIntent(key)) }) {
+        // Bottom bar on the folded phone, navigation rail when unfolded: chosen by window size.
+        NavigationSuiteScaffold(
+            navigationSuiteItems = {
+                Tab.entries.forEach { t ->
+                    item(
+                        selected = tab == t,
+                        onClick = {
+                            if (tab != t) haptics.tick()
+                            tab = t
+                        },
+                        icon = { Icon(t.icon, contentDescription = null) },
+                        label = { Text(t.label) },
+                    )
+                }
             },
-            label = "tab",
-        ) { current ->
-            when (current) {
-                Tab.Home -> HomeScreen(vm, onOpenGames = { tab = Tab.Games })
-                Tab.Games -> GamesScreen(vm)
-                Tab.Rewards -> RewardsScreen(vm)
-                Tab.Settings -> SettingsScreen(vm)
+        ) {
+            // Shared-axis style: the new tab rises in slightly as the old one fades out.
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    (fadeIn(tween(MotionTokens.MEDIUM, delayMillis = 60)) + slideInVertically(tween(MotionTokens.MEDIUM)) { it / 20 }) togetherWith
+                        fadeOut(tween(MotionTokens.SHORT - 60))
+                },
+                label = "tab",
+            ) { current ->
+                when (current) {
+                    Tab.Home -> if (allView) AllAccountsHome(vm, onManage = { tab = Tab.Settings })
+                    else HomeScreen(vm, onOpenGames = { tab = Tab.Games }, onManage = { tab = Tab.Settings })
+                    Tab.Games -> GamesScreen(vm, onManage = { tab = Tab.Settings })
+                    Tab.Rewards -> RewardsScreen(vm, onManage = { tab = Tab.Settings })
+                    Tab.Settings -> SettingsScreen(vm)
+                }
             }
         }
+        AddAccountDialog(vm)
+        AccountAddedDialog(vm)
+        SignInStatus(vm)
+    }
+}
+
+/** Progress and errors of a sign-in started from inside the app (adding or re-signing an account). */
+@Composable
+private fun SignInStatus(vm: MainViewModel) {
+    val state by vm.account.collectAsStateWithLifecycle()
+    when {
+        state.busy -> AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Signing in…") },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+            confirmButton = {},
+        )
+        state.error != null -> AlertDialog(
+            onDismissRequest = vm::clearSignInError,
+            title = { Text("Couldn't sign in") },
+            text = { Text(state.error.orEmpty()) },
+            confirmButton = { TextButton(onClick = vm::clearSignInError) { Text("OK") } },
+        )
     }
 }
 

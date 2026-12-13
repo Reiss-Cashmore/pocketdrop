@@ -28,9 +28,8 @@ import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
-import dev.dropspike.DropSpikeApp
 import dev.dropspike.data.DiagLog
-import dev.dropspike.data.Prefs
+import dev.dropspike.twitch.WebIdentity
 
 /**
  * Twitch's normal login page in a WebView. We never see the password: we wait for Twitch
@@ -38,6 +37,10 @@ import dev.dropspike.data.Prefs
  *
  * Deliberately plain Android views, not Compose: on a Pixel 10 Pro Fold (Android 17, Vanadium
  * WebView 154) a WebView hosted in Compose loaded the page (DOM present) but never drew.
+ *
+ * Each account signs in inside its own WebView profile ([EXTRA_PROFILE]), cleared first, so the
+ * page can never pick up another account's session. The token is handed back in memory
+ * ([takeResult]); the caller checks it with Twitch and decides which account it belongs to.
  */
 class LoginActivity : Activity() {
 
@@ -49,6 +52,8 @@ class LoginActivity : Activity() {
     private var software = false
     private var consoleLines = 0
     private var done = false
+    private var profile: String? = null
+    private lateinit var cookies: CookieManager
 
     private val cookiePoll = object : Runnable {
         override fun run() {
@@ -59,7 +64,9 @@ class LoginActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        DiagLog.i("login: opened, plain views (WebView ${WebView.getCurrentWebViewPackage()?.versionName})")
+        profile = intent.getStringExtra(EXTRA_PROFILE)?.takeIf { intent.getBooleanExtra(EXTRA_PROFILED, false) }
+        result = null
+        DiagLog.i("login: opened, plain views (WebView ${WebView.getCurrentWebViewPackage()?.versionName}, ${profile?.let { "profile $it" } ?: "shared cookie jar"})")
 
         val dp = resources.displayMetrics.density
         val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -137,20 +144,26 @@ class LoginActivity : Activity() {
         }
         setContentView(root)
 
-        webView.loadUrl(LOGIN_URL)
-        webView.post(cookiePoll)
+        // Start signed out: a stale or another account's session must not be picked up.
+        cookies.removeAllCookies {
+            if (isFinishing || isDestroyed) return@removeAllCookies
+            webView.loadUrl(LOGIN_URL)
+            webView.post(cookiePoll)
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(): WebView = WebView(this).apply {
+        // Must come first, before the view does anything else.
+        cookies = WebIdentity.attach(this, profile)
         setBackgroundColor(Color.WHITE)
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.mediaPlaybackRequiresUserGesture = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         defaultUserAgent = settings.userAgentString
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        cookies.setAcceptCookie(true)
+        cookies.setAcceptThirdPartyCookies(this, true)
 
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
@@ -210,10 +223,7 @@ class LoginActivity : Activity() {
         val cookies = readCookies()
         val token = cookies["auth-token"]
         if (token.isNullOrBlank()) return false
-        val prefs = DropSpikeApp.instance.prefs
-        cookies["unique_id"]?.takeIf { it.isNotBlank() }?.let { prefs.deviceId = it }
-        prefs.authToken = token
-        prefs.clientId = Prefs.WEB_CLIENT_ID
+        result = Result(token, cookies["unique_id"]?.takeIf { it.isNotBlank() })
         DiagLog.i("login: got auth-token cookie (unique_id ${if (cookies.containsKey("unique_id")) "present" else "absent"})")
         done = true
         setResult(RESULT_OK)
@@ -235,14 +245,25 @@ class LoginActivity : Activity() {
     }
 
     private fun readCookies(): Map<String, String> {
-        val raw = CookieManager.getInstance().getCookie("https://www.twitch.tv") ?: return emptyMap()
+        val raw = this.cookies.getCookie("https://www.twitch.tv") ?: return emptyMap()
         return raw.split(";").mapNotNull {
             val i = it.indexOf('=')
             if (i <= 0) null else it.substring(0, i).trim() to it.substring(i + 1).trim()
         }.toMap()
     }
 
+    /** What a successful sign-in hands back: the session token and Twitch's device id cookie. */
+    class Result(val token: String, val deviceId: String?)
+
     companion object {
+        const val EXTRA_PROFILE = "profile"
+        const val EXTRA_PROFILED = "profiled"
+
+        @Volatile private var result: Result? = null
+
+        /** The last sign-in's result, once. */
+        fun takeResult(): Result? = result.also { result = null }
+
         private const val LOGIN_URL = "https://www.twitch.tv/login"
         private const val MOBILE_LOGIN_URL = "https://m.twitch.tv/login"
         private const val DESKTOP_UA =

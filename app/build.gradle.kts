@@ -3,6 +3,10 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 
+// Beta builds (`-Pbeta`, from the beta branch in CI) install beside the normal app: their own
+// package, name and data, so testing them can't disturb the app you rely on.
+val beta = providers.gradleProperty("beta").isPresent
+
 android {
     namespace = "dev.dropspike"
     compileSdk = 37
@@ -12,7 +16,10 @@ android {
         minSdk = 29
         targetSdk = 37
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "0.1.${versionCode}"
+        versionName = if (beta) "0.2.${versionCode}-beta" else "0.1.${versionCode}"
+        if (beta) applicationIdSuffix = ".beta"
+        manifestPlaceholders["appLabel"] = if (beta) "PocketDrop Beta" else "PocketDrop"
+        buildConfigField("boolean", "BETA", beta.toString())
     }
 
     signingConfigs {
@@ -82,10 +89,14 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.androidx.webkit)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 // AGP 9.4's bundled lint depends on libraries with published advisories (found by the OSV scan

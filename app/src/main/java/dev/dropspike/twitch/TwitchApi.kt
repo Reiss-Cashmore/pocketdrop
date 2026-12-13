@@ -3,6 +3,8 @@ package dev.dropspike.twitch
 import dev.dropspike.data.Prefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import dev.dropspike.data.DiagLog
 import okhttp3.FormBody
@@ -189,33 +191,15 @@ data class DropProgress(val campaign: String, val game: String, val drop: String
 
 class TwitchApi(private val prefs: Prefs, private val userAgent: String) {
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .addInterceptor(::logCall)
-        .build()
+    /** One connection pool for every account; requests carry each account's own headers. */
+    private val http get() = sharedHttp
 
-    /** One log line per request: what it was (tag), status, time, size. Never headers or bodies. */
-    private fun logCall(chain: Interceptor.Chain): Response {
-        val req = chain.request()
-        val label = req.tag(String::class.java) ?: "${req.url.host}${req.url.encodedPath}"
-        val started = System.nanoTime()
-        return try {
-            chain.proceed(req).also { resp ->
-                val ms = (System.nanoTime() - started) / 1_000_000
-                val size = resp.body.contentLength().takeIf { it >= 0 }?.let { " ${it}B" } ?: ""
-                val line = "http ${label.removePrefix(QUIET)} → ${resp.code} in ${ms}ms$size"
-                when {
-                    !resp.isSuccessful -> DiagLog.w(line)
-                    // Dozens of these a minute; the miner logs one summary line instead.
-                    !label.startsWith(QUIET) -> DiagLog.i(line)
-                }
-            }
-        } catch (e: IOException) {
-            DiagLog.e("http $label failed after ${(System.nanoTime() - started) / 1_000_000}ms", e)
-            throw e
-        }
-    }
+    /**
+     * When Twitch last answered 401 to this account's sign-in (0 = never). The miner's supervisor
+     * checks the token when this is set and asks for a new sign-in if Twitch rejects it.
+     */
+    @Volatile
+    var authRejectedAt: Long = 0L
 
     suspend fun validate(token: String): TokenInfo = withContext(Dispatchers.IO) {
         val req = Request.Builder()
@@ -479,7 +463,20 @@ class TwitchApi(private val prefs: Prefs, private val userAgent: String) {
     suspend fun liveStreams(game: InvCampaign, limit: Int = 20): List<LiveStream> =
         liveStreams(WatchedGame(game.gameId, game.gameName, game.gameSlug ?: slugOf(game.gameName)), limit)
 
+    /**
+     * Which channels are live for a game is the same for every account, so the answer is shared
+     * for a minute: several accounts mining one game make one directory call, not one each.
+     */
     suspend fun liveStreams(game: WatchedGame, limit: Int = 20): List<LiveStream> {
+        val cacheKey = game.name.lowercase().ifEmpty { game.slug }
+        val now = System.currentTimeMillis()
+        liveCache[cacheKey]?.let { (at, size, list) ->
+            if (now - at < LIVE_CACHE_MS && size >= limit) return list.take(limit)
+        }
+        return fetchLiveStreams(game, limit).also { liveCache[cacheKey] = Triple(now, limit, it) }
+    }
+
+    private suspend fun fetchLiveStreams(game: WatchedGame, limit: Int): List<LiveStream> {
         val nameKey = game.name.lowercase()
         val known = resolvedSlugs[nameKey]
         val slug = known?.second ?: game.slug
@@ -686,8 +683,13 @@ class TwitchApi(private val prefs: Prefs, private val userAgent: String) {
         // Twitch sometimes answers PersistedQueryNotFound once; DropForge retries after a second.
         var root = JSONObject()
         for (attempt in 0..1) {
+            GqlGate.acquire()
             root = http.newCall(request).execute().use { resp ->
                 val text = resp.body.string()
+                when (resp.code) {
+                    401 -> authRejectedAt = System.currentTimeMillis()
+                    429 -> GqlGate.slowDown(resp.header("Retry-After")?.toLongOrNull())
+                }
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${text.take(300)}")
                 JSONObject(text)
             }
@@ -715,6 +717,36 @@ class TwitchApi(private val prefs: Prefs, private val userAgent: String) {
     companion object {
         private val JSON = "application/json".toMediaType()
 
+        private val sharedHttp: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .addInterceptor(Interceptor { logCall(it) })
+                .build()
+        }
+
+        /** One log line per request: what it was (tag), status, time, size. Never headers or bodies. */
+        private fun logCall(chain: Interceptor.Chain): Response {
+            val req = chain.request()
+            val label = req.tag(String::class.java) ?: "${req.url.host}${req.url.encodedPath}"
+            val started = System.nanoTime()
+            return try {
+                chain.proceed(req).also { resp ->
+                    val ms = (System.nanoTime() - started) / 1_000_000
+                    val size = resp.body.contentLength().takeIf { it >= 0 }?.let { " ${it}B" } ?: ""
+                    val line = "http ${label.removePrefix(QUIET)} → ${resp.code} in ${ms}ms$size"
+                    when {
+                        !resp.isSuccessful -> DiagLog.w(line)
+                        // Dozens of these a minute; the miner logs one summary line instead.
+                        !label.startsWith(QUIET) -> DiagLog.i(line)
+                    }
+                }
+            } catch (e: IOException) {
+                DiagLog.e("http $label failed after ${(System.nanoTime() - started) / 1_000_000}ms", e)
+                throw e
+            }
+        }
+
         /** An account-link page, or null for blank values and Twitch's placeholder (its own home page). */
         fun realLinkUrl(raw: String?): String? {
             val u = raw?.trim().orEmpty()
@@ -728,6 +760,36 @@ class TwitchApi(private val prefs: Prefs, private val userAgent: String) {
         /** Game name (lowercase) → (when looked up, real directory slug or null if the lookup failed). */
         private val resolvedSlugs = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String?>>()
         private const val SLUG_RETRY_MS = 30 * 60_000L
+
+        /** Game name (lowercase) → (fetched at, how many asked for, live streams). Shared by all accounts. */
+        private val liveCache = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Int, List<LiveStream>>>()
+        private const val LIVE_CACHE_MS = 60_000L
+    }
+}
+
+/**
+ * Spaces out GQL requests from every account together (at most one per [SPACING_MS]), and makes
+ * them all wait when Twitch answers 429 Too Many Requests. Shared because Twitch sees one phone.
+ */
+internal object GqlGate {
+    private const val SPACING_MS = 100L
+    private const val DEFAULT_BACKOFF_MS = 30_000L
+    private val mutex = Mutex()
+    private var nextAt = 0L
+    @Volatile private var pausedUntil = 0L
+
+    private fun now() = System.nanoTime() / 1_000_000
+
+    suspend fun acquire() = mutex.withLock {
+        val wait = maxOf(nextAt, pausedUntil) - now()
+        if (wait > 0) delay(wait)
+        nextAt = now() + SPACING_MS
+    }
+
+    fun slowDown(retryAfterSec: Long?) {
+        val ms = retryAfterSec?.takeIf { it in 1..600 }?.times(1000) ?: DEFAULT_BACKOFF_MS
+        pausedUntil = maxOf(pausedUntil, now() + ms)
+        DiagLog.w("twitch: 429 Too Many Requests, every account waits ${ms / 1000}s")
     }
 }
 

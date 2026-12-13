@@ -13,17 +13,18 @@ import javax.crypto.spec.GCMParameterSpec
  * Encrypts secrets (the Twitch sign-in and integrity tokens) with an AES key held in the
  * Android Keystore. The key never leaves secure hardware and can't be exported, so a copy of
  * the app's files alone doesn't reveal the tokens.
+ *
+ * Each account has its own key ([forAccount]), so removing an account deletes its key and
+ * leaves nothing of it readable. [legacy] is the single key older versions used.
  */
-object SecureStore {
-    private const val ALIAS = "pocketdrop-secrets"
-    private const val TRANSFORM = "AES/GCM/NoPadding"
+class SecureStore private constructor(private val alias: String) {
 
     private fun key(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+        (store.getKey(alias, null) as? SecretKey)?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
         generator.init(
-            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
@@ -46,4 +47,20 @@ object SecureStore {
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
         String(cipher.doFinal(Base64.decode(body, Base64.NO_WRAP)))
     }.onFailure { DiagLog.w("secure store: decrypt failed: ${it.javaClass.simpleName}") }.getOrNull()
+
+    /** Destroys the key: everything encrypted with it becomes unreadable. */
+    fun deleteKey() {
+        runCatching { KeyStore.getInstance(KEYSTORE).apply { load(null) }.deleteEntry(alias) }
+            .onFailure { DiagLog.w("secure store: delete key failed: ${it.javaClass.simpleName}") }
+    }
+
+    companion object {
+        private const val KEYSTORE = "AndroidKeyStore"
+        private const val TRANSFORM = "AES/GCM/NoPadding"
+
+        /** The one key versions before multi-account used. Only read during migration. */
+        val legacy = SecureStore("pocketdrop-secrets")
+
+        fun forAccount(key: String) = SecureStore("pocketdrop-acct-$key")
+    }
 }

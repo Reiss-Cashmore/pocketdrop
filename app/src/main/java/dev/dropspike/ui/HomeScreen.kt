@@ -58,13 +58,13 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.dropspike.DropSpikeApp
 import dev.dropspike.data.UptimeLog
 import dev.dropspike.service.AutoMine
 import dev.dropspike.service.Miner
 import dev.dropspike.service.MinerService
 import dev.dropspike.service.MinerState
 import dev.dropspike.service.MinerStatus
+import dev.dropspike.service.RunState
 import dev.dropspike.service.MiningNow
 import dev.dropspike.twitch.InvCampaign
 import dev.dropspike.twitch.InvDrop
@@ -74,17 +74,19 @@ import dev.dropspike.twitch.WatchedGame
 import dev.dropspike.twitch.slugOf
 
 @Composable
-fun HomeScreen(vm: MainViewModel, onOpenGames: () -> Unit) {
-    val status by MinerState.status.collectAsStateWithLifecycle()
+fun HomeScreen(vm: MainViewModel, onOpenGames: () -> Unit, onManage: () -> Unit) {
+    val key = LocalAccount.current.key
+    val statuses by MinerState.accounts.collectAsStateWithLifecycle()
+    val status = statuses[key] ?: MinerStatus(key = key)
     val inventory by vm.inventory.collectAsStateWithLifecycle()
     val games by vm.games.collectAsStateWithLifecycle()
-    val account by vm.account.collectAsStateWithLifecycle()
-    val uptime by UptimeLog.entries.collectAsStateWithLifecycle()
+    val allUptime by UptimeLog.entries.collectAsStateWithLifecycle()
+    val uptime = remember(allUptime, key) { allUptime.filter { it.account == key } }
     val perms = rememberPermissionState()
     var openCampaign by rememberSaveable { mutableStateOf<String?>(null) }
     var subsExpanded by rememberSaveable { mutableStateOf(false) }
     var rewardsExpanded by rememberSaveable { mutableStateOf(false) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { if (!MinerState.status.value.running) vm.refreshInventory() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { if (!MinerState.running(key)) vm.refreshInventory() }
 
     // While mining, the service already reads the inventory every minute.
     val campaigns = if (status.running && status.campaigns.isNotEmpty()) status.campaigns else inventory.campaigns
@@ -122,11 +124,11 @@ fun HomeScreen(vm: MainViewModel, onOpenGames: () -> Unit) {
         item(key = "header") {
             ScreenHeader(
                 "PocketDrop",
-                account.login?.let { "Signed in as $it" },
                 leading = { AppLogo(48.dp) },
+                trailing = { AccountChip(vm, allowAll = true, onManage = onManage) },
             )
         }
-        item(key = "hero") { HeroCard(status, games, perms, onOpenGames, onOpenMining = ::openFor) }
+        item(key = "hero") { HeroCard(vm, status, games, perms, onOpenGames, onOpenMining = ::openFor) }
         item(key = "setup") { SetupChecklist(games, perms, onOpenGames, vm) }
         item(key = "uptime") {
             Section("Uptime", "What each mining minute achieved", icon = AppIcons.Schedule) {
@@ -222,6 +224,7 @@ private fun MinerStatus.mode() = when {
 /** The big status card at the top of Home. Each state has its own tint and content, cross-faded. */
 @Composable
 private fun HeroCard(
+    vm: MainViewModel,
     status: MinerStatus,
     games: GamesState,
     perms: PermissionState,
@@ -229,7 +232,12 @@ private fun HeroCard(
     onOpenMining: (MiningNow) -> Unit,
 ) {
     val context = LocalContext.current
-    val prefs = DropSpikeApp.instance.prefs
+    val account = LocalAccount.current
+    val prefs = account.prefs
+    val accounts by vm.accounts.collectAsStateWithLifecycle()
+    val multi = accounts.size >= 2
+    val info = accounts.firstOrNull { it.key == account.key }
+    val signIn = LocalSignIn.current
     val scheme = MaterialTheme.colorScheme
     val haptics = rememberHaptics()
     val mode = status.mode()
@@ -266,7 +274,7 @@ private fun HeroCard(
                     HeroMode.Paused -> PausedHero(s.waiting.orEmpty())
                     HeroMode.Mining -> s.now?.let { MiningHero(it, s.second, onOpenMining) }
                     HeroMode.Searching -> SearchingHero(s.summary)
-                    HeroMode.Stopped -> StoppedHero(games)
+                    HeroMode.Stopped -> StoppedHero(games, s)
                 }
             }
 
@@ -280,25 +288,30 @@ private fun HeroCard(
                     OutlinedButton(
                         onClick = {
                             haptics.confirm()
-                            if (prefs.autoMine) AutoMine.pauseAfterStop()
-                            MinerService.stop(context)
+                            // With several accounts, Stop here stops only this one; the others carry on.
+                            if (multi) vm.setMiningEnabled(account.key, false) else vm.stopAll()
                         },
                         interactionSource = interaction,
                         modifier = Modifier.fillMaxWidth().height(52.dp).pressScale(interaction),
                     ) {
                         Icon(AppIcons.Stop, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Stop mining")
+                        Text(if (multi) "Stop this account" else "Stop mining")
                     }
                 } else {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Button(
                             onClick = {
                                 haptics.confirm()
+                                if (info != null && (info.needsSignIn || !info.signedIn)) {
+                                    signIn(account.key)
+                                    return@Button
+                                }
                                 if (!perms.notificationsOk) perms.requestNotifications()
                                 prefs.sessionActive = false
                                 prefs.autoMinePausedUntil = 0
-                                MinerService.start(context)
+                                vm.setMiningEnabled(account.key, true)
+                                if (!multi) MinerService.start(context)
                             },
                             interactionSource = interaction,
                             modifier = Modifier.fillMaxWidth().height(56.dp).pressScale(interaction),
@@ -306,7 +319,14 @@ private fun HeroCard(
                         ) {
                             Icon(Icons.Default.PlayArrow, null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Start mining", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                when {
+                                    info != null && (info.needsSignIn || !info.signedIn) -> "Sign in again"
+                                    multi -> "Start this account"
+                                    else -> "Start mining"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                            )
                         }
                         if (games.watched.isEmpty()) {
                             Text(
@@ -404,13 +424,20 @@ private fun PausedHero(waiting: String) {
 }
 
 @Composable
-private fun StoppedHero(games: GamesState) {
-    val prefs = DropSpikeApp.instance.prefs
+private fun StoppedHero(games: GamesState, status: MinerStatus) {
+    val prefs = LocalAccount.current.prefs
     val scheme = MaterialTheme.colorScheme
     val checking by AutoMine.checking.collectAsStateWithLifecycle()
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Pill("Stopped", scheme.surfaceContainerHighest, scheme.onSurfaceVariant)
+        when (status.state) {
+            RunState.NeedsSignIn -> Pill("Signed out", scheme.errorContainer, scheme.onErrorContainer, dot = StatusColors.critical)
+            RunState.Waiting, RunState.Resting -> Pill(status.state.label, scheme.secondaryContainer, scheme.onSecondaryContainer)
+            else -> Pill("Stopped", scheme.surfaceContainerHighest, scheme.onSurfaceVariant)
+        }
         Text("Not mining", style = MaterialTheme.typography.headlineSmall)
+        if (status.state in setOf(RunState.NeedsSignIn, RunState.Waiting, RunState.Resting) && status.summary.isNotEmpty()) {
+            Hint(status.summary)
+        }
         Hint(
             if (games.watched.isEmpty()) "Pick the games you want, or just start: drops you already have in progress are mined too."
             else "Up first: ${games.watched.take(3).joinToString { it.name }}${if (games.watched.size > 3) " and ${games.watched.size - 3} more" else ""}.",
@@ -590,7 +617,7 @@ private fun RewardCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
-    val prefs = DropSpikeApp.instance.prefs
+    val prefs = LocalAccount.current.prefs
     var choices by remember { mutableStateOf(0) }
     val overrides = remember(choices, tick) { prefs.rewardGames }
     val progress = remember(choices, tick) { prefs.rewardProgress[r.id] }
@@ -718,7 +745,7 @@ private fun CampaignCard(c: InvCampaign, mining: Boolean, onClick: () -> Unit, m
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 when {
-                                    d.done && Miner.isStuck(DropSpikeApp.instance.prefs, d.id) -> "Claim on Twitch"
+                                    d.done && Miner.isStuck(LocalAccount.current.prefs, d.id) -> "Claim on Twitch"
                                     d.done -> "Claiming"
                                     d.subOnly && d.currentSubs > 0 -> "${d.currentSubs}/${d.requiredSubs} subs"
                                     d.subOnly -> "Needs ${d.requiredSubs} sub${if (d.requiredSubs == 1) "" else "s"}"

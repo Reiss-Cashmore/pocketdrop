@@ -11,11 +11,14 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import dev.dropspike.DropSpikeApp
+import dev.dropspike.data.Account
 import dev.dropspike.data.Conditions
 import dev.dropspike.data.DiagLog
 import dev.dropspike.data.Prefs
 import dev.dropspike.data.SystemInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.text.DateFormat
@@ -38,16 +41,43 @@ object AutoMine {
     private val _checking = MutableStateFlow(false)
     val checking: StateFlow<Boolean> = _checking
 
+    /** Accounts auto mine may start: signed in, switched on, auto mine on and not paused after Stop. */
+    fun autoAccounts(): List<Account> = DropSpikeApp.instance.accounts.accounts.value
+        .filter { it.signedIn && it.prefs.miningEnabled && it.prefs.autoMine && !paused(it.prefs) }
+
+    /**
+     * The first of [accounts] (in priority order) with something live to mine, and what. One account's
+     * failure (network, expired sign-in) doesn't stop the others being checked.
+     */
+    suspend fun firstWork(context: Context, accounts: List<Account>, stamp: String, trigger: String): Pair<Account, String>? {
+        for (a in accounts) {
+            val found = withContext(DiagLog.tag.asContextElement("@${a.login}")) {
+                try {
+                    Miner(context, a.prefs, a.api).hasWork()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    a.prefs.lastWakeCheck = "$stamp · check failed: ${e.message}"
+                    DiagLog.i("auto mine: check failed: ${e.message}")
+                    null
+                }
+            }
+            if (found != null) {
+                a.prefs.lastWakeCheck = "$stamp · $found ($trigger)"
+                return a to found
+            }
+            a.prefs.lastWakeCheck = "$stamp · nothing live ($trigger)"
+        }
+        return null
+    }
+
     /** Checks once (throttled) and starts mining if something is live. Safe to call often. */
     suspend fun check(context: Context, trigger: String) {
-        val prefs = DropSpikeApp.instance.prefs
-        if (!prefs.autoMine || prefs.authToken == null || MinerState.status.value.running) return
-        Conditions.blocked(context, prefs)?.let {
+        val app = DropSpikeApp.instance
+        val accounts = autoAccounts()
+        if (accounts.isEmpty() || MinerState.service.value.running) return
+        Conditions.blocked(context, app.settings)?.let {
             DiagLog.i("auto mine: skipped ($trigger), $it")
-            return
-        }
-        if (paused(prefs)) {
-            DiagLog.i("auto mine: skipped ($trigger), paused after Stop until ${SystemInfo.time(prefs.autoMinePausedUntil)}")
             return
         }
         val now = SystemClock.elapsedRealtime()
@@ -57,21 +87,18 @@ object AutoMine {
         _checking.value = true
         val stamp = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
         try {
-            DiagLog.i("auto mine: checking ($trigger)")
-            val found = Miner(context, prefs, DropSpikeApp.instance.api).hasWork()
-            if (found == null) {
-                prefs.lastWakeCheck = "$stamp · nothing live ($trigger)"
+            DiagLog.i("auto mine: checking ${accounts.size} account(s) ($trigger)")
+            val (account, found) = firstWork(context, accounts, stamp, trigger) ?: run {
                 DiagLog.i("auto mine: nothing to mine")
                 return
             }
-            if (MinerState.status.value.running) return
-            val started = runCatching { MinerService.start(context, reason = "auto mine, $trigger: $found") }
-            prefs.lastWakeCheck = "$stamp · $found · ${if (started.isSuccess) "started mining" else "start blocked"}"
-            DiagLog.i("auto mine: $found → ${started.exceptionOrNull()?.let { "start blocked (${it.javaClass.simpleName}: ${it.message})" } ?: "started mining"}")
+            if (MinerState.service.value.running) return
+            val started = runCatching { MinerService.start(context, reason = "auto mine, $trigger: $account, $found") }
+            account.prefs.lastWakeCheck = "$stamp · $found · ${if (started.isSuccess) "started mining" else "start blocked"}"
+            DiagLog.i("auto mine: $account, $found → ${started.exceptionOrNull()?.let { "start blocked (${it.javaClass.simpleName}: ${it.message})" } ?: "started mining"}")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            prefs.lastWakeCheck = "$stamp · check failed: ${e.message}"
             DiagLog.i("auto mine: check failed: ${e.message}")
         } finally {
             inFlight.set(false)
@@ -81,8 +108,8 @@ object AutoMine {
 
     /** The user tapped Stop: don't undo that the next time the app opens or a check runs. */
     fun pauseAfterStop() {
-        val prefs = DropSpikeApp.instance.prefs
-        prefs.autoMinePausedUntil = System.currentTimeMillis() + PAUSE_MS
+        val until = System.currentTimeMillis() + PAUSE_MS
+        DropSpikeApp.instance.accounts.accounts.value.forEach { it.prefs.autoMinePausedUntil = until }
         DiagLog.i("auto mine: paused for ${PAUSE_MS / 60_000} min after Stop")
     }
 
@@ -109,7 +136,6 @@ class BootReceiver : BroadcastReceiver() {
         }
         DiagLog.i("event: $trigger")
         WakeWorker.schedule(context)
-        val prefs = DropSpikeApp.instance.prefs
-        if (prefs.autoMine && prefs.authToken != null) AutoMine.checkSoon(context, trigger)
+        if (DropSpikeApp.instance.accounts.accounts.value.any { it.signedIn && it.prefs.autoMine }) AutoMine.checkSoon(context, trigger)
     }
 }

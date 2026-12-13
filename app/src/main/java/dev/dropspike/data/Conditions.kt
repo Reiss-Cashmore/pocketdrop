@@ -25,9 +25,9 @@ object Conditions {
     }
 
     /** Why mining has to wait right now, or null when it can go ahead. */
-    fun blocked(context: Context, prefs: Prefs): String? = when {
-        prefs.onlyCharging && !pluggedIn(context) -> "waiting for a charger"
-        prefs.onlyWifi && !onWifi(context) -> "waiting for Wi-Fi"
+    fun blocked(context: Context, settings: AppSettings): String? = when {
+        settings.onlyCharging && !pluggedIn(context) -> "waiting for a charger"
+        settings.onlyWifi && !onWifi(context) -> "waiting for Wi-Fi"
         else -> null
     }
 }

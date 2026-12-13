@@ -49,7 +49,11 @@ data class IntegrityToken(val token: String, val expiresAtMs: Long, val claims: 
  * `window.fetch` and then calling `POST gql.twitch.tv/integrity`. Ported from DropForge's
  * network/integrity.py (Chrome over CDP there, an Android WebView here). Main thread only.
  */
-class IntegrityMinter(private val webView: WebView) {
+class IntegrityMinter(
+    private val webView: WebView,
+    /** The jar [webView] uses: its account's profile ([WebIdentity.attach]). */
+    private val cookies: CookieManager = CookieManager.getInstance(),
+) {
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun mint(
@@ -65,7 +69,6 @@ class IntegrityMinter(private val webView: WebView) {
     ): IntegrityToken = withTimeout(timeoutMs) {
         webView.settings.javaScriptEnabled = true
         webView.settings.domStorageEnabled = true
-        val cookies = CookieManager.getInstance()
         cookies.setAcceptCookie(true)
         cookies.setAcceptThirdPartyCookies(webView, true)
         // DropForge signs the page in (Network.setCookie) with a web-client token. Other clients'

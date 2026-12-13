@@ -44,16 +44,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.dropspike.data.Prefs
 import dev.dropspike.data.SystemInfo
 
 private val THEMES = listOf("system" to "System", "light" to "Light", "dark" to "Dark")
 
 @Composable
 fun SettingsScreen(vm: MainViewModel) {
-    val account by vm.account.collectAsStateWithLifecycle()
     val dynamic by vm.dynamicColor.collectAsStateWithLifecycle()
-    val integrity by vm.integrity.collectAsStateWithLifecycle()
     val mining by vm.mining.collectAsStateWithLifecycle()
     val themeMode by vm.themeMode.collectAsStateWithLifecycle()
     val perms = rememberPermissionState()
@@ -63,30 +60,8 @@ fun SettingsScreen(vm: MainViewModel) {
 
     ScreenList {
         item { ScreenHeader("Settings") }
-        item {
-            Section("Account", icon = Icons.Default.Person) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(48.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(account.login?.take(1)?.uppercase().orEmpty(), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onPrimary)
-                    }
-                    Spacer(Modifier.width(16.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(account.login.orEmpty(), style = MaterialTheme.typography.titleMedium)
-                        Hint(if (account.clientId == Prefs.WEB_CLIENT_ID) "Twitch web session · full campaign list" else "Code sign-in · campaign list limited")
-                    }
-                    OutlinedButton(onClick = vm::signOut) { Text("Sign out") }
-                }
-                val tokenOk = integrity.expiresAt > System.currentTimeMillis()
-                SettingRow(
-                    "Campaign access",
-                    if (tokenOk) "Unlocked until ${formatTime(integrity.expiresAt)}; renewed automatically" else "Renewed automatically when needed",
-                    icon = Icons.Default.CheckCircle,
-                )
-            }
-        }
+        item(key = "accounts") { AccountsSection(vm) }
+        item(key = "this-account") { ThisAccountSection(vm) }
         item {
             Section("Background", "What Android needs to let mining run with the screen off", icon = Icons.Default.Notifications) {
                 SettingRow(
@@ -108,25 +83,12 @@ fun SettingsScreen(vm: MainViewModel) {
             }
         }
         item {
-            Section("Mining", "When and how PocketDrop watches", icon = AppIcons.Drop) {
+            Section("Mining", "All accounts", icon = AppIcons.Drop) {
                 SettingRow("Only while charging", "Pause mining when the phone is unplugged", icon = AppIcons.Bolt) {
                     Switch(checked = mining.onlyCharging, onCheckedChange = { haptics.tick(); vm.setOnlyCharging(it) })
                 }
                 SettingRow("Only on Wi-Fi", "Pause mining on mobile data (it uses very little: no video is streamed)", icon = AppIcons.Wifi) {
                     Switch(checked = mining.onlyWifi, onCheckedChange = { haptics.tick(); vm.setOnlyWifi(it) })
-                }
-                SettingRow(
-                    "Mine before linking accounts",
-                    "Earn drops for games whose account isn't linked yet; they wait, unclaimed, until you link it",
-                    icon = AppIcons.Link,
-                ) {
-                    Switch(checked = mining.mineUnlinked, onCheckedChange = { haptics.tick(); vm.setMineUnlinked(it) })
-                }
-                SettingRow("Watch two channels", "Mine two games at once, like a second browser tab", icon = AppIcons.Gamepad) {
-                    Switch(checked = mining.twoChannels, onCheckedChange = { haptics.tick(); vm.setTwoChannels(it) })
-                }
-                if (mining.twoChannels) {
-                    StatusLine(false, "Experimental: Twitch may not credit both channels every minute, and sometimes credits only one. Check the uptime chart; turn this off if progress slows.")
                 }
             }
         }

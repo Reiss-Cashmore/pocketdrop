@@ -482,7 +482,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         val status = result.getOrNull() ?: return false
         val accepted = status == "ELIGIBLE_FOR_ALL" || status == "DROP_INSTANCE_ALREADY_CLAIMED"
         if (accepted) {
-            ClaimLog.record(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED"))
+            ClaimLog.record(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED", prefs.key))
             details.remove(key(WatchedGame(c.gameId, c.gameName, "")))
             discovered[c.id] = c.copy(drops = c.drops.map { if (it.id == d.id) it.copy(claimed = true) else it })
         }
@@ -561,7 +561,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             val status = result.getOrNull() ?: continue
             // "Already claimed" can mean an earlier day's chest, so only a fresh claim counts.
             if (status == "ELIGIBLE_FOR_ALL") {
-                ClaimLog.record(ClaimEntry(now, r.game.ifEmpty { r.brand }, "", r.name, r.rewards.joinToString().ifEmpty { "Twitch reward" }, r.imageUrl, "CLAIMED"))
+                ClaimLog.record(ClaimEntry(now, r.game.ifEmpty { r.brand }, "", r.name, r.rewards.joinToString().ifEmpty { "Twitch reward" }, r.imageUrl, "CLAIMED", prefs.key))
                 return true
             }
         }
@@ -834,7 +834,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         // Twitch can answer ELIGIBLE_FOR_ALL and still never deliver the drop.
         for (c in campaigns) for (d in c.drops) {
             if (d.claimed && stuck.containsKey(d.id)) {
-                ClaimLog.record(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED"))
+                ClaimLog.record(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED", prefs.key))
                 DiagLog.i("miner: ${c.gameName} · ${d.name} is now claimed")
                 stuck = stuck - d.id
             }

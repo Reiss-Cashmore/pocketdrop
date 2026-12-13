@@ -5,20 +5,23 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.webkit.WebSettings
 import android.webkit.WebView
+import dev.dropspike.data.AccountRegistry
+import dev.dropspike.data.AppSettings
 import dev.dropspike.data.ClaimLog
 import dev.dropspike.data.DiagLog
-import dev.dropspike.data.Prefs
 import dev.dropspike.data.SystemInfo
 import dev.dropspike.data.UptimeLog
 import dev.dropspike.service.WakeWorker
-import dev.dropspike.twitch.TwitchApi
 import dev.dropspike.ui.applyNightMode
 
 class DropSpikeApp : Application() {
 
-    lateinit var prefs: Prefs
+    /** Phone-wide settings. Anything about a Twitch account lives in that [dev.dropspike.data.Account]. */
+    lateinit var settings: AppSettings
         private set
-    lateinit var api: TwitchApi
+
+    /** The Twitch accounts, each with its own settings, keys and Twitch client. */
+    lateinit var accounts: AccountRegistry
         private set
 
     override fun onCreate() {
@@ -26,7 +29,7 @@ class DropSpikeApp : Application() {
         instance = this
         DiagLog.init(this)
         installCrashLogger()
-        prefs = Prefs(this)
+        settings = AppSettings(this)
         UptimeLog.init(this)
         ClaimLog.init(this)
         DiagLog.i("process start: DropSpike ${SystemInfo.appVersion(this)} · ${SystemInfo.device()} · WebView ${SystemInfo.webView()}")
@@ -38,8 +41,10 @@ class DropSpikeApp : Application() {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         // Use the WebView's own user agent for API calls so requests look like they come
         // from the same browser that minted the integrity token.
-        api = TwitchApi(prefs, userAgent = WebSettings.getDefaultUserAgent(this))
-        applyNightMode(this, prefs.themeMode)
+        // Built after the logs: moving a pre-multi-account sign-in over also moves its history.
+        accounts = AccountRegistry(this, settings, userAgent = WebSettings.getDefaultUserAgent(this))
+        DiagLog.i("process start: ${accounts.accounts.value.size} account(s)${if (BuildConfig.BETA) ", beta build" else ""}")
+        applyNightMode(this, settings.themeMode)
         WakeWorker.schedule(this)
 
         getSystemService(NotificationManager::class.java).createNotificationChannel(

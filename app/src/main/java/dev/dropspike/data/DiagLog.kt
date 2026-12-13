@@ -23,6 +23,13 @@ object DiagLog {
     private const val MAX_BYTES = 4L * 1024 * 1024
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
+    /**
+     * The account a line is about ("@login"), set for a whole coroutine with
+     * `DiagLog.tag.asContextElement("@login")` so every line from that account's miner, its HTTP
+     * calls included, carries it.
+     */
+    val tag = ThreadLocal<String?>()
+
     private var file: File? = null
     private var previous: File? = null
 
@@ -43,7 +50,8 @@ object DiagLog {
         write("E", if (t == null) msg else "$msg: ${t.javaClass.simpleName}: ${t.message}")
 
     @Synchronized
-    private fun write(level: String, msg: String) {
+    private fun write(level: String, raw: String) {
+        val msg = tag.get()?.let { "$it $raw" } ?: raw
         val line = "${fmt.format(Date())} $level [${Thread.currentThread().name.take(18)}|${Process.myPid()}] $msg"
         when (level) {
             "E" -> Log.e("DropSpike", msg)

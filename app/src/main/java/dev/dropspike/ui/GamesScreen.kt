@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -78,7 +79,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.dropspike.DropSpikeApp
+import dev.dropspike.data.AccountInfo
 import dev.dropspike.service.Miner
 import dev.dropspike.twitch.WatchedGame
 import java.text.DateFormat
@@ -115,8 +116,11 @@ private fun dateHint(game: WatchedGame, sort: PickerSort): String? {
 }
 
 @Composable
-fun GamesScreen(vm: MainViewModel) {
+fun GamesScreen(vm: MainViewModel, onManage: () -> Unit) {
     val state by vm.games.collectAsStateWithLifecycle()
+    val accounts by vm.accounts.collectAsStateWithLifecycle()
+    val me = LocalAccount.current.key
+    val others = accounts.filter { it.key != me }
     val perms = rememberPermissionState()
     var picking by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
@@ -125,10 +129,16 @@ fun GamesScreen(vm: MainViewModel) {
     ScreenList {
         item {
             ScreenHeader("Games", "Mined first, top to bottom") {
-                FilledTonalButton(onClick = { picking = true }) {
-                    Icon(Icons.Default.Add, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Add")
+                AccountChip(vm, allowAll = false, onManage = onManage)
+                Spacer(Modifier.width(8.dp))
+                if (accounts.size >= 2) {
+                    IconButton(onClick = { picking = true }) { Icon(Icons.Default.Add, "Add games") }
+                } else {
+                    FilledTonalButton(onClick = { picking = true }) {
+                        Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add")
+                    }
                 }
             }
         }
@@ -137,6 +147,7 @@ fun GamesScreen(vm: MainViewModel) {
                 Section("Watch list", icon = AppIcons.Gamepad, modifier = Modifier.animateItem()) {
                     EmptyState(AppIcons.Gamepad, "No games yet", "Add the games whose drops you want. They're mined even before you've started their campaign.") {
                         FilledTonalButton(onClick = { picking = true }) { Text("Choose games") }
+                        if (others.isNotEmpty()) CopyFromButton(others, vm::copyWatchedFrom)
                     }
                 }
             }
@@ -144,7 +155,8 @@ fun GamesScreen(vm: MainViewModel) {
             item(key = "watch-header") {
                 Row(Modifier.animateItem().padding(top = 4.dp), verticalAlignment = Alignment.Bottom) {
                     Text("Watch list", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    Hint("${state.watched.size} game${if (state.watched.size == 1) "" else "s"} · top is mined first")
+                    if (others.isNotEmpty()) CopyFromButton(others, vm::copyWatchedFrom)
+                    else Hint("${state.watched.size} game${if (state.watched.size == 1) "" else "s"} · top is mined first")
                 }
             }
             itemsIndexed(state.watched, key = { _, g -> "w-" + g.slug }) { i, g ->
@@ -246,8 +258,8 @@ private fun WatchedRow(
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(game.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val notCounting = Miner.notCountingUntil(DropSpikeApp.instance.prefs, game)
-                val allEarned = Miner.allEarnedUntil(DropSpikeApp.instance.prefs, game)
+                val notCounting = Miner.notCountingUntil(LocalAccount.current.prefs, game)
+                val allEarned = Miner.allEarnedUntil(LocalAccount.current.prefs, game)
                 if (allEarned != null) {
                     Pill("All drops earned", scheme.secondaryContainer, scheme.onSecondaryContainer)
                     Hint("Checking again ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(allEarned))}")
@@ -270,7 +282,7 @@ private fun WatchedRow(
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(game.linkUrl)))
                         },
                     ) {
-                        val mineUnlinked = DropSpikeApp.instance.prefs.mineUnlinked
+                        val mineUnlinked = LocalAccount.current.prefs.mineUnlinked
                         Pill(
                             when {
                                 mineUnlinked -> if (game.linkUrl != null) "Link account to claim" else "Needs account link to claim"
@@ -299,7 +311,7 @@ private fun WatchedRow(
 private fun GamePicker(state: GamesState, vm: MainViewModel, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var onlySelected by remember { mutableStateOf(false) }
-    val prefs = DropSpikeApp.instance.prefs
+    val prefs = LocalAccount.current.prefs
     var sort by remember { mutableStateOf(PickerSort.entries.firstOrNull { it.name == prefs.pickerSort } ?: PickerSort.Recommended) }
     var sortMenu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
@@ -449,5 +461,33 @@ private fun GameTile(game: WatchedGame, selected: Boolean, onToggle: () -> Unit,
             game.campaigns > 0 -> Text("${game.campaigns} campaign${if (game.campaigns == 1) "" else "s"}", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
         }
         detail?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant, textAlign = TextAlign.Center) }
+    }
+}
+
+/** Replaces this account's watch list with a copy of another account's (asks first). */
+@Composable
+private fun CopyFromButton(others: List<AccountInfo>, onCopy: (String) -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf<AccountInfo?>(null) }
+    Box {
+        TextButton(onClick = { menu = true }) { Text("Copy from…") }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            others.forEach { a ->
+                DropdownMenuItem(
+                    text = { Text("@${a.login}") },
+                    leadingIcon = { AccountAvatar(a, 24.dp) },
+                    onClick = { menu = false; confirm = a },
+                )
+            }
+        }
+    }
+    confirm?.let { a ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text("Copy @${a.login}'s games?") },
+            text = { Text("This replaces this account's watch list with @${a.login}'s, in the same order. Later changes to either list stay separate.") },
+            confirmButton = { TextButton(onClick = { onCopy(a.key); confirm = null }) { Text("Copy") } },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
+        )
     }
 }

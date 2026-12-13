@@ -7,6 +7,7 @@ import dev.dropspike.DropSpikeApp
 import dev.dropspike.service.MinerState
 import dev.dropspike.service.WakeWorker
 import dev.dropspike.twitch.IntegrityRenewer
+import dev.dropspike.twitch.WebIdentity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -28,8 +29,6 @@ object ReportBuilder {
 
     suspend fun build(context: Context): String = withContext(Dispatchers.IO) {
         val app = DropSpikeApp.instance
-        val prefs = app.prefs
-        val status = MinerState.status.value
         val now = System.currentTimeMillis()
         val out = StringBuilder()
 
@@ -47,77 +46,98 @@ object ReportBuilder {
         kv("WebView", SystemInfo.webView())
         kv("Process", "pid ${Process.myPid()}, up ${(SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()) / 60_000} min")
 
-        section("Account")
-        kv("Signed in as", prefs.login ?: "not signed in")
-        kv("User id", prefs.userId ?: "?")
-        kv("Client id", prefs.clientId + if (prefs.clientId == Prefs.WEB_CLIENT_ID) " (web)" else "")
-        kv("Auth token stored", prefs.authToken != null)
-        kv("Device id", prefs.deviceId.take(6) + "…")
+        val settings = app.settings
+        val service = MinerState.service.value
+        val accounts = app.accounts.accounts.value
 
-        section("Integrity token")
-        val integrity = prefs.integrityToken
-        kv("Stored", integrity != null)
-        if (integrity != null) {
-            kv("Format", integrity.split('.').take(2).joinToString(".").take(16) + "…")
-            kv("Expires", "${SystemInfo.time(prefs.integrityExpiry)} (${(prefs.integrityExpiry - now) / MINUTE} min from now)")
-            kv("Fresh enough for background use", IntegrityRenewer.isFresh(prefs))
-        }
-
-        section("Settings")
-        kv("Watched games", prefs.watchedGames.mapIndexed { i, g -> "${i + 1}. ${g.name} [${g.slug}]" }.joinToString("  ").ifEmpty { "none" })
-        kv("Only mine watched games", prefs.onlyWatched)
-        kv("Background check", if (prefs.wakeIntervalMin == 0) "off" else "every ${prefs.wakeIntervalMin} min")
-        kv("Auto mine", prefs.autoMine)
-        kv("Watch two channels", prefs.twoChannels)
-        kv("Mine before linking accounts", prefs.mineUnlinked)
-        kv("Only while charging", prefs.onlyCharging)
-        kv("Only on Wi-Fi", prefs.onlyWifi)
-        kv("Theme", prefs.themeMode)
-        kv("Claims recorded by PocketDrop", ClaimLog.entries.value.size)
-        kv("Game list", "${prefs.gameCatalog.size} games, updated ${SystemInfo.time(prefs.gameCatalogAt)}")
+        section("Phone-wide settings")
+        kv("Accounts", accounts.joinToString { "${it} (${it.key})" }.ifEmpty { "none" })
+        kv("Accounts mining at once", settings.maxMining)
+        kv("Data layout", "schema ${settings.schema}")
+        kv("Cookie isolation", WebIdentity.mode)
+        kv("Background check", if (settings.wakeIntervalMin == 0) "off" else "every ${settings.wakeIntervalMin} min")
+        kv("Only while charging", settings.onlyCharging)
+        kv("Only on Wi-Fi", settings.onlyWifi)
+        kv("Theme", settings.themeMode)
 
         section("Power, permissions, network")
         SystemInfo.power(context).forEach { (k, v) -> kv(k, v) }
 
         section("Background check (WorkManager)")
         kv("WorkManager", WakeWorker.describe(context))
-        kv("Last check", prefs.lastWakeCheck.ifEmpty { "none yet" })
 
         section("Mining service")
-        kv("Running", status.running)
-        kv("Session started", SystemInfo.time(prefs.sessionStartedAt))
-        kv("Last tick", SystemInfo.time(prefs.lastTickAt) + if (prefs.lastTickAt > 0) " (${(now - prefs.lastTickAt) / 1000}s ago)" else "")
-        kv("Ticks this process", status.ticks)
-        kv("Largest gap between ticks", "${status.maxGapSec}s")
-        kv("Ended without Stop (killed?)", !status.running && prefs.sessionActive)
-        kv("Doing", status.summary.ifEmpty { "—" })
-        kv("Paused by charging/Wi-Fi rule", status.waiting ?: "no")
-        status.detail.forEach { (k, v) -> kv(k, v) }
+        kv("Running", service.running)
+        kv("Session started", SystemInfo.time(settings.sessionStartedAt))
+        kv("Last supervisor tick", SystemInfo.time(settings.lastTickAt) + if (settings.lastTickAt > 0) " (${(now - settings.lastTickAt) / 1000}s ago)" else "")
+        kv("Ended without Stop (killed?)", !service.running && settings.sessionActive)
+        kv("Paused by charging/Wi-Fi rule", service.waiting ?: "no")
 
-        val entries = UptimeLog.entries.value.sortedBy { it.atMs }
-        uptimeHourly(entries, now, status.running, ::line)
-        uptimeDetail(entries, now, ::line)
+        for (account in accounts) {
+            val prefs = account.prefs
+            val status = MinerState.of(account.key)
+            out.append("\n######## ").append(account.toString()).append(" (").append(account.key).append(") ########\n")
 
-        section("Inventory snapshot (fetched now)")
-        val inventory = withTimeoutOrNull(20_000) { runCatching { app.api.inventoryCampaigns() } }
-        when {
-            prefs.authToken == null -> line("not signed in")
-            inventory == null -> line("timed out")
-            inventory.isFailure -> line("failed: ${inventory.exceptionOrNull()?.message}")
-            else -> inventory.getOrThrow().sortedBy { it.gameName.lowercase() }.forEach { c ->
-                line(
-                    "${c.gameName} · ${c.name} · ends ${SystemInfo.time(c.endsAtMs)}" +
-                        (if (c.allowedLogins.isNotEmpty()) " · ${c.allowedLogins.size} allowed channels" else ""),
-                )
-                c.drops.forEach { d ->
-                    val state = when {
-                        d.claimed -> "claimed"
-                        d.done -> "DONE, unclaimed"
-                        !d.preconditionsMet -> "locked (needs earlier drop)"
-                        d.subOnly -> "subscription drop (${d.currentSubs}/${d.requiredSubs} subs, can't be mined)"
-                        else -> "open"
+            section("$account · account")
+            kv("User id", prefs.userId ?: "?")
+            kv("Client id", prefs.clientId + if (prefs.clientId == Prefs.WEB_CLIENT_ID) " (web)" else "")
+            kv("Auth token stored", prefs.authToken != null)
+            kv("Needs sign-in", prefs.needsSignIn)
+            kv("Device id", prefs.deviceId.take(6) + "…")
+            kv("WebView profile", prefs.webProfile ?: "shared cookie jar")
+
+            section("$account · integrity token")
+            val integrity = prefs.integrityToken
+            kv("Stored", integrity != null)
+            if (integrity != null) {
+                kv("Format", integrity.split('.').take(2).joinToString(".").take(16) + "…")
+                kv("Expires", "${SystemInfo.time(prefs.integrityExpiry)} (${(prefs.integrityExpiry - now) / MINUTE} min from now)")
+                kv("Fresh enough for background use", IntegrityRenewer.isFresh(prefs))
+            }
+
+            section("$account · settings")
+            kv("Mining switched on", prefs.miningEnabled)
+            kv("Watched games", prefs.watchedGames.mapIndexed { i, g -> "${i + 1}. ${g.name} [${g.slug}]" }.joinToString("  ").ifEmpty { "none" })
+            kv("Only mine watched games", prefs.onlyWatched)
+            kv("Auto mine", prefs.autoMine)
+            kv("Watch two channels", prefs.twoChannels)
+            kv("Mine before linking accounts", prefs.mineUnlinked)
+            kv("Claims recorded by PocketDrop", ClaimLog.forAccount(account.key).size)
+            kv("Game list", "${prefs.gameCatalog.size} games, updated ${SystemInfo.time(prefs.gameCatalogAt)}")
+            kv("Last background check", prefs.lastWakeCheck.ifEmpty { "none yet" })
+
+            section("$account · mining")
+            kv("State", status.state.label)
+            kv("Ticks", status.ticks)
+            kv("Largest gap between ticks", "${status.maxGapSec}s")
+            kv("Doing", status.summary.ifEmpty { "—" })
+            status.detail.forEach { (k, v) -> kv(k, v) }
+
+            val entries = UptimeLog.entries.value.filter { it.account == account.key }.sortedBy { it.atMs }
+            uptimeHourly(entries, now, status.running, ::line)
+            uptimeDetail(entries, now, ::line)
+
+            section("$account · inventory snapshot (fetched now)")
+            val inventory = withTimeoutOrNull(20_000) { runCatching { account.api.inventoryCampaigns() } }
+            when {
+                prefs.authToken == null -> line("not signed in")
+                inventory == null -> line("timed out")
+                inventory.isFailure -> line("failed: ${inventory.exceptionOrNull()?.message}")
+                else -> inventory.getOrThrow().sortedBy { it.gameName.lowercase() }.forEach { c ->
+                    line(
+                        "${c.gameName} · ${c.name} · ends ${SystemInfo.time(c.endsAtMs)}" +
+                            (if (c.allowedLogins.isNotEmpty()) " · ${c.allowedLogins.size} allowed channels" else ""),
+                    )
+                    c.drops.forEach { d ->
+                        val state = when {
+                            d.claimed -> "claimed"
+                            d.done -> "DONE, unclaimed"
+                            !d.preconditionsMet -> "locked (needs earlier drop)"
+                            d.subOnly -> "subscription drop (${d.currentSubs}/${d.requiredSubs} subs, can't be mined)"
+                            else -> "open"
+                        }
+                        line("    - ${d.name}: ${d.minutes}/${d.required} min, $state")
                     }
-                    line("    - ${d.name}: ${d.minutes}/${d.required} min, $state")
                 }
             }
         }

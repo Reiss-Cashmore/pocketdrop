@@ -67,7 +67,7 @@ fun OnboardingScreen(vm: MainViewModel) {
     var codeLogin by remember { mutableStateOf(false) }
     var pasting by remember { mutableStateOf(false) }
     val login = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) vm.onTokenStored()
+        vm.onLoginResult(it.resultCode == Activity.RESULT_OK)
     }
 
     Box(
@@ -128,7 +128,7 @@ fun OnboardingScreen(vm: MainViewModel) {
 
             val signIn = remember { MutableInteractionSource() }
             Button(
-                onClick = { login.launch(Intent(context, LoginActivity::class.java)) },
+                onClick = { login.launch(vm.signInIntent(null)) },
                 enabled = !account.busy,
                 interactionSource = signIn,
                 modifier = Modifier.fillMaxWidth().height(56.dp).enterStagger(7).pressScale(signIn),
@@ -168,7 +168,7 @@ private fun Feature(icon: ImageVector, title: String, body: String, modifier: Mo
 }
 
 @Composable
-private fun PasteTokenDialog(onDismiss: () -> Unit, onToken: (String) -> Unit) {
+internal fun PasteTokenDialog(onDismiss: () -> Unit, onToken: (String) -> Unit) {
     var text by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,

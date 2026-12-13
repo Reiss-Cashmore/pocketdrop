@@ -24,7 +24,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import dev.dropspike.service.Miner
-import dev.dropspike.DropSpikeApp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -72,7 +71,7 @@ internal fun CampaignSheet(
     val game = remember(c.gameId) { WatchedGame(c.gameId, c.gameName, c.gameSlug ?: slugOf(c.gameName)) }
     val now = System.currentTimeMillis()
     val earned = c.drops.count { it.claimed || it.done }
-    val prefs = DropSpikeApp.instance.prefs
+    val prefs = LocalAccount.current.prefs
     val stuckIds = c.drops.filter { it.done && !it.claimed && Miner.isStuck(prefs, it.id) }.map { it.id }.toSet()
     fun open(url: String) = context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
 

@@ -2,7 +2,8 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    # main publishes the normal app; beta publishes PocketDrop Beta as a prerelease beside it.
+    branches: [main, beta]
     # Docs-only changes don't change the app, so they don't build or publish a release.
     paths-ignore: ["**.md", "docs/**", "art/**", "LICENSE"]
   pull_request:
@@ -47,7 +48,9 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           set -o pipefail
-          ./gradlew assembleRelease --warning-mode=all 2>&1 | tee build.log
+          flags=""
+          if [ "$GITHUB_REF" = "refs/heads/beta" ]; then flags="-Pbeta"; fi
+          ./gradlew $flags testReleaseUnitTest assembleRelease --warning-mode=all 2>&1 | tee build.log
 
       # Surface compiler and Gradle warnings/errors as annotations, readable without the logs.
       - name: Report build problems
@@ -109,7 +112,12 @@ jobs:
 
       # versionName is 0.1.<run number> (app/build.gradle.kts); the tag and file name match it.
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk PocketDrop-0.1.${{ github.run_number }}.apk
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/beta" ]; then
+            cp app/build/outputs/apk/release/app-release.apk PocketDrop-Beta-0.2.${{ github.run_number }}.apk
+          else
+            cp app/build/outputs/apk/release/app-release.apk PocketDrop-0.1.${{ github.run_number }}.apk
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
@@ -140,6 +148,32 @@ jobs:
           target_commitish: ${{ github.sha }}
           make_latest: "true"
           files: PocketDrop-*.apk
+
+      # Beta builds: a prerelease that is never marked latest, so the normal app's Obtainium entry
+      # (latest release, prereleases off) never sees them. PocketDrop Beta is its own app.
+      - name: Beta release notes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && env.SIGNING_STORE_FILE != ''
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'beta-*' 2>/dev/null || git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          {
+            echo "**Beta: multi-account mining.** Installs as a separate app, PocketDrop Beta, beside PocketDrop. Not for everyday use."
+            echo
+            echo "## Changes"
+            git log ${previous:+$previous..}HEAD --no-merges --format='- %s' | grep -v '^- Merge ' | head -40
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Publish beta prerelease
+        if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && env.SIGNING_STORE_FILE != ''
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: beta-0.2.${{ github.run_number }}
+          name: PocketDrop Beta 0.2.${{ github.run_number }}
+          body_path: release-notes.md
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          make_latest: "false"
+          files: PocketDrop-Beta-*.apk
 
   # Sends the resolved dependency tree (including transitive ones) to GitHub, so Dependabot
   # alerts cover every library in the APK, not just the ones named in the version catalog.

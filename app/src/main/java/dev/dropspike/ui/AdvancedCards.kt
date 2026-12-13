@@ -225,6 +225,8 @@ internal fun MintOverlay(vm: MainViewModel) {
     DisposableEffect(pending) {
         val dp = context.resources.displayMetrics.density
         val webView = WebView(context).apply { setBackgroundColor(android.graphics.Color.WHITE) }
+        // The account's own cookie jar; must be set before the WebView loads anything.
+        dev.dropspike.twitch.WebIdentity.attach(webView, vm.mintProfile)
         val layout = android.widget.LinearLayout(context).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding((16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())

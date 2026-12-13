@@ -1,14 +1,20 @@
 package dev.dropspike.ui
 
 import android.app.Application
-import android.webkit.CookieManager
+import android.content.Intent
 import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.dropspike.DropSpikeApp
+import dev.dropspike.data.Account
+import dev.dropspike.data.AccountInfo
 import dev.dropspike.data.DiagLog
 import dev.dropspike.data.Prefs
 import dev.dropspike.service.AutoMine
+import dev.dropspike.service.MinerService
+import dev.dropspike.service.MinerState
+import dev.dropspike.service.Mining
+import dev.dropspike.service.MiningNotifications
 import dev.dropspike.service.WakeWorker
 import dev.dropspike.twitch.ApiOrigin
 import dev.dropspike.twitch.BrowserProbe
@@ -25,6 +31,7 @@ import dev.dropspike.twitch.MintSurface
 import dev.dropspike.twitch.Queries
 import dev.dropspike.twitch.Reward
 import dev.dropspike.twitch.WatchedGame
+import dev.dropspike.twitch.WebIdentity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,6 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -67,7 +75,15 @@ data class GamesState(
     val rewardCampaigns: List<dev.dropspike.twitch.RewardCampaign> = emptyList(),
 )
 
-data class MiningSettings(val twoChannels: Boolean, val onlyCharging: Boolean, val onlyWifi: Boolean, val mineUnlinked: Boolean)
+data class MiningSettings(
+    val twoChannels: Boolean = false,
+    val onlyCharging: Boolean = false,
+    val onlyWifi: Boolean = false,
+    val mineUnlinked: Boolean = true,
+    /** This account's mining switch. */
+    val enabled: Boolean = true,
+    val maxMining: Int = 4,
+)
 
 data class RewardsState(
     val account: List<Reward> = emptyList(),
@@ -93,35 +109,59 @@ data class GateState(
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
-    private val prefs = DropSpikeApp.instance.prefs
-    private val api = DropSpikeApp.instance.api
+    private val registry = DropSpikeApp.instance.accounts
+    private val settings = DropSpikeApp.instance.settings
 
-    private val _account = MutableStateFlow(AccountState(login = prefs.login, clientId = prefs.authToken?.let { prefs.clientId }))
+    /** Every account, for the picker, Home and Settings. */
+    val accounts: StateFlow<List<AccountInfo>> = registry.infos
+
+    /** Home shows all accounts at once. */
+    val showAll: StateFlow<Boolean> = registry.showAll
+
+    private val _current = MutableStateFlow(registry.current)
+    /** The account the per-account screens show; null only before the first sign-in. */
+    val current: StateFlow<Account?> = _current
+
+    /** The current account. Null only before the first sign-in. */
+    private val acct: Account? get() = registry.current
+
+    private val _account = MutableStateFlow(accountState())
     val account: StateFlow<AccountState> = _account
 
-    private val _integrity = MutableStateFlow(
-        IntegrityState(
-            expiresAt = prefs.integrityExpiry,
-            isBadBot = prefs.integrityToken?.let { IntegrityMinter.decodeClaims(it)?.opt("is_bad_bot")?.toString() },
-        ),
-    )
+    private fun accountState(busy: Boolean = false, error: String? = null) =
+        AccountState(login = acct?.prefs?.login, clientId = acct?.prefs?.takeIf { it.authToken != null }?.clientId, busy = busy, error = error)
+
+    private val _integrity = MutableStateFlow(loadIntegrity())
     val integrity: StateFlow<IntegrityState> = _integrity
+
+    private fun loadIntegrity(page: MintPage = MintPage.Light, surface: MintSurface = MintSurface.Visible): IntegrityState {
+        val p = acct?.prefs ?: return IntegrityState(page = page, surface = surface)
+        return IntegrityState(
+            page = page,
+            surface = surface,
+            expiresAt = p.integrityExpiry,
+            isBadBot = p.integrityToken?.let { IntegrityMinter.decodeClaims(it)?.opt("is_bad_bot")?.toString() },
+        )
+    }
 
     private val _games = MutableStateFlow(loadGames())
     val games: StateFlow<GamesState> = _games
 
-    private fun loadGames(busy: Boolean = false, error: String? = null) = GamesState(
-        watched = prefs.watchedGames,
-        catalog = prefs.gameCatalog,
-        catalogAt = prefs.gameCatalogAt,
-        busy = busy,
-        error = error,
-        onlyWatched = prefs.onlyWatched,
-        wakeIntervalMin = prefs.wakeIntervalMin,
-        lastWakeCheck = prefs.lastWakeCheck,
-        autoMine = prefs.autoMine,
-        rewardCampaigns = prefs.rewardCampaigns,
-    )
+    private fun loadGames(busy: Boolean = false, error: String? = null): GamesState {
+        val prefs = acct?.prefs ?: return GamesState(wakeIntervalMin = settings.wakeIntervalMin)
+        return GamesState(
+            watched = prefs.watchedGames,
+            catalog = prefs.gameCatalog,
+            catalogAt = prefs.gameCatalogAt,
+            busy = busy,
+            error = error,
+            onlyWatched = prefs.onlyWatched,
+            wakeIntervalMin = settings.wakeIntervalMin,
+            lastWakeCheck = prefs.lastWakeCheck,
+            autoMine = prefs.autoMine,
+            rewardCampaigns = prefs.rewardCampaigns,
+        )
+    }
 
     /** Re-read settings the background check may have changed (e.g. its last result). */
     fun reloadGames() {
@@ -129,69 +169,82 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshGameCatalog() = viewModelScope.launch {
+        val a = acct ?: return@launch
         _games.value = loadGames(busy = true)
-        val result = GameCatalog.refresh(getApplication(), prefs, api)
-        _games.value = loadGames(error = result.exceptionOrNull()?.message)
+        val result = GameCatalog.refresh(getApplication(), a.prefs, a.api)
+        if (acct?.key == a.key) _games.value = loadGames(error = result.exceptionOrNull()?.message)
+    }
+
+    private fun editWatched(change: (List<WatchedGame>) -> List<WatchedGame>) {
+        val prefs = acct?.prefs ?: return
+        prefs.locked { prefs.watchedGames = change(prefs.watchedGames) }
+        reloadGames()
     }
 
     fun toggleWatched(game: WatchedGame) {
-        val current = prefs.watchedGames
-        val removing = current.any { it.slug == game.slug }
-        prefs.watchedGames = if (removing) current.filterNot { it.slug == game.slug } else current + game
-        DiagLog.i("games: ${if (removing) "unwatched" else "watching"} ${game.name}; list now ${prefs.watchedGames.joinToString { it.name }.ifEmpty { "empty" }}")
-        reloadGames()
+        var removing = false
+        editWatched { current ->
+            removing = current.any { it.slug == game.slug }
+            if (removing) current.filterNot { it.slug == game.slug } else current + game
+        }
+        DiagLog.i("games: ${acct} ${if (removing) "unwatched" else "watching"} ${game.name}; list now ${_games.value.watched.joinToString { it.name }.ifEmpty { "empty" }}")
     }
 
     /** Put [game] at the top of the watch list (adding it if needed). */
     fun mineFirst(game: WatchedGame) {
-        val rest = prefs.watchedGames.filterNot { it.slug == game.slug || game.matches(it.id, it.name) }
-        val entry = prefs.watchedGames.firstOrNull { it.slug == game.slug || game.matches(it.id, it.name) }
-            ?: prefs.gameCatalog.firstOrNull { game.matches(it.id, it.name) }
-            ?: game
-        prefs.watchedGames = listOf(entry) + rest
-        DiagLog.i("games: ${game.name} moved to the top; list now ${prefs.watchedGames.joinToString { it.name }}")
-        reloadGames()
+        val catalog = acct?.prefs?.gameCatalog.orEmpty()
+        editWatched { current ->
+            val rest = current.filterNot { it.slug == game.slug || game.matches(it.id, it.name) }
+            val entry = current.firstOrNull { it.slug == game.slug || game.matches(it.id, it.name) }
+                ?: catalog.firstOrNull { game.matches(it.id, it.name) }
+                ?: game
+            listOf(entry) + rest
+        }
+        DiagLog.i("games: ${acct}: ${game.name} moved to the top; list now ${_games.value.watched.joinToString { it.name }}")
     }
 
-    fun moveWatchedUp(game: WatchedGame) {
-        val list = prefs.watchedGames.toMutableList()
+    fun moveWatchedUp(game: WatchedGame) = editWatched { current ->
+        val list = current.toMutableList()
         val i = list.indexOfFirst { it.slug == game.slug }
-        if (i > 0) {
-            list.add(i - 1, list.removeAt(i))
-            prefs.watchedGames = list
-            reloadGames()
-        }
+        if (i > 0) list.add(i - 1, list.removeAt(i))
+        list
     }
 
-    fun moveWatchedDown(game: WatchedGame) {
-        val list = prefs.watchedGames.toMutableList()
+    fun moveWatchedDown(game: WatchedGame) = editWatched { current ->
+        val list = current.toMutableList()
         val i = list.indexOfFirst { it.slug == game.slug }
-        if (i in 0 until list.lastIndex) {
-            list.add(i + 1, list.removeAt(i))
-            prefs.watchedGames = list
-            reloadGames()
-        }
+        if (i in 0 until list.lastIndex) list.add(i + 1, list.removeAt(i))
+        list
+    }
+
+    /** Replaces the current account's watch list with a copy of [fromKey]'s (a copy, not a link). */
+    fun copyWatchedFrom(fromKey: String) {
+        val from = registry.get(fromKey) ?: return
+        val list = from.prefs.watchedGames
+        editWatched { list }
+        DiagLog.i("games: ${acct}: copied ${list.size} games from $from")
     }
 
     fun setOnlyWatched(on: Boolean) {
-        prefs.onlyWatched = on
+        acct?.prefs?.onlyWatched = on
         DiagLog.i("games: only watched = $on")
         reloadGames()
     }
 
     fun setWakeInterval(minutes: Int) {
-        prefs.wakeIntervalMin = minutes
+        settings.wakeIntervalMin = minutes
         WakeWorker.schedule(getApplication())
         DiagLog.i("wake: check ${if (minutes == 0) "off" else "every $minutes min"}")
         reloadGames()
     }
 
-    /** Auto mine on (with a background check, 30 min unless one is already set) or off. */
+    /** Auto mine on (with a background check, 30 min unless one is already set) or off, for this account. */
     fun setAutoMine(on: Boolean) {
+        val prefs = acct?.prefs ?: return
         prefs.autoMine = on
         prefs.autoMinePausedUntil = 0
-        DiagLog.i("auto mine: turned ${if (on) "on" else "off"}")
-        if (on && prefs.wakeIntervalMin == 0) setWakeInterval(30) else reloadGames()
+        DiagLog.i("auto mine: ${acct} turned ${if (on) "on" else "off"}")
+        if (on && settings.wakeIntervalMin == 0) setWakeInterval(30) else reloadGames()
         if (on) autoMineCheck("auto mine turned on")
     }
 
@@ -201,6 +254,184 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         reloadGames()
     }
 
+    // ---- Accounts ------------------------------------------------------------------------------
+
+    fun select(key: String) {
+        if (registry.get(key) == null) return
+        registry.select(key)
+    }
+
+    fun showAllAccounts() = registry.showAllAccounts()
+
+    /** An account's mining switch: on starts it (and the service if needed), off stops only it. */
+    fun setMiningEnabled(key: String, on: Boolean) {
+        val a = registry.get(key) ?: return
+        a.prefs.miningEnabled = on
+        if (on) a.prefs.autoMinePausedUntil = 0
+        DiagLog.i("accounts: $a mining switched ${if (on) "on" else "off"}")
+        registry.publish()
+        _mining.value = loadMining()
+        MinerService.reconcile(getApplication(), startIfStopped = on)
+    }
+
+    /** Start every signed-in account (switching them on). */
+    fun startAll() {
+        registry.accounts.value.filter { it.signedIn }.forEach {
+            it.prefs.miningEnabled = true
+            it.prefs.autoMinePausedUntil = 0
+        }
+        registry.publish()
+        _mining.value = loadMining()
+        settings.sessionActive = false
+        MinerService.start(getApplication(), reason = "user tapped Start all")
+    }
+
+    fun stopAll() {
+        if (registry.accounts.value.any { it.prefs.autoMine }) AutoMine.pauseAfterStop()
+        MinerService.stop(getApplication())
+    }
+
+    fun moveAccount(key: String, delta: Int) {
+        registry.move(key, delta)
+        MinerService.reconcile(getApplication())
+    }
+
+    fun setMaxMining(n: Int) {
+        settings.maxMining = n
+        DiagLog.i("accounts: up to ${settings.maxMining} mining at once")
+        _mining.value = loadMining()
+        MinerService.reconcile(getApplication())
+    }
+
+    private val _addOpen = MutableStateFlow(false)
+    /** The "Add a Twitch account" explanation is showing. */
+    val addOpen: StateFlow<Boolean> = _addOpen
+    fun openAddAccount() { _addOpen.value = true }
+    fun closeAddAccount() { _addOpen.value = false }
+
+    private val _added = MutableStateFlow<String?>(null)
+    /** Key of an account just added, while the "which games?" step shows. */
+    val added: StateFlow<String?> = _added
+
+    /** Last step of adding an account: copy a watch list, and start it now or leave it switched off. */
+    fun finishAdd(key: String, copyFrom: String?, startNow: Boolean) {
+        _added.value = null
+        val a = registry.get(key) ?: return
+        copyFrom?.let { registry.get(it) }?.let { from -> a.prefs.watchedGames = from.prefs.watchedGames }
+        a.prefs.miningEnabled = startNow
+        registry.publish()
+        reloadGames()
+        _mining.value = loadMining()
+        if (startNow) MinerService.reconcile(getApplication(), startIfStopped = true)
+    }
+
+    /** Names of an account's watched games, for the "copy from" choices. */
+    fun watchedOf(key: String): List<String> = registry.get(key)?.prefs?.watchedGames?.map { it.name }.orEmpty()
+
+    fun clearSignInError() = _account.update { it.copy(error = null) }
+
+    private val _removing = MutableStateFlow<String?>(null)
+    val removing: StateFlow<String?> = _removing
+
+    /**
+     * Removes an account: hidden at once, its miner stopped and awaited, then its files, key, history
+     * and WebView profile deleted. If the app dies part-way, the next start finishes the job.
+     */
+    fun removeAccount(key: String) = viewModelScope.launch {
+        val a = registry.get(key) ?: return@launch
+        _removing.value = key
+        val profile = a.prefs.webProfile
+        DiagLog.i("accounts: removing $a")
+        registry.markRemoving(key)
+        Mining.stopAccount(key)
+        withContext(Dispatchers.IO) { registry.purge(key) }
+        WebIdentity.discard(profile)
+        MiningNotifications.clearSignInNeeded(getApplication(), key)
+        MinerState.forget(key)
+        _removing.value = null
+        MinerService.reconcile(getApplication())
+    }
+
+    // Sign-in: a new account gets a fresh key and WebView profile up front, so its cookies never
+    // touch another account's. Signing in again reuses the account's own profile.
+    private var pendingKey: String? = null
+    private var pendingProfile: String? = null
+    private var reauthKey: String? = null
+
+    /** The LoginActivity intent for adding an account (null) or signing [reauth] in again. */
+    fun signInIntent(reauth: String? = null): Intent {
+        _addOpen.value = false
+        prepareSignIn(reauth)
+        return Intent(getApplication(), LoginActivity::class.java)
+            .putExtra(LoginActivity.EXTRA_PROFILE, pendingProfile)
+            .putExtra(LoginActivity.EXTRA_PROFILED, pendingProfile != null)
+    }
+
+    private fun prepareSignIn(reauth: String?) {
+        val existing = reauth?.let { registry.get(it) }
+        reauthKey = existing?.key
+        pendingKey = existing?.key ?: registry.newKey()
+        pendingProfile = existing?.prefs?.webProfile ?: pendingKey?.let { WebIdentity.profileFor(it) }
+        _account.value = accountState()
+    }
+
+    /** LoginActivity finished: if it got a token, confirm it with Twitch and store it. */
+    fun onLoginResult(ok: Boolean) {
+        val result = LoginActivity.takeResult()
+        if (!ok || result == null) {
+            abandonSignIn()
+            return
+        }
+        completeSignIn(result.token, result.deviceId)
+    }
+
+    private fun abandonSignIn() {
+        val profile = pendingProfile
+        if (reauthKey == null && profile != null) {
+            viewModelScope.launch { WebIdentity.discard(profile) }
+        }
+        pendingKey = null
+        pendingProfile = null
+        reauthKey = null
+    }
+
+    private fun completeSignIn(token: String, deviceId: String?) = viewModelScope.launch {
+        val key = pendingKey ?: registry.newKey().also { pendingKey = it }
+        val profile = pendingProfile
+        val reauth = reauthKey?.let { registry.get(it) }
+        _account.update { it.copy(busy = true, error = null) }
+        val validated = runCatching { (reauth ?: registry.draft(key)).api.validate(token) }
+        validated.onSuccess { info ->
+            if (reauth != null && reauth.prefs.userId != null && reauth.prefs.userId != info.userId) {
+                DiagLog.i("account: signed in as @${info.login} while signing $reauth in again; not switching accounts")
+                _account.value = accountState(error = "That's @${info.login}, not $reauth. Sign in as $reauth, or use Add account.")
+                return@launch
+            }
+            val (account, added) = try {
+                registry.register(key, token, info.clientId, info, deviceId, profile)
+            } catch (e: IllegalStateException) {
+                _account.value = accountState(error = e.message)
+                abandonSignIn()
+                return@launch
+            }
+            // Signed in to an account that was already here: the new profile isn't needed.
+            if (!added && profile != null && profile != account.prefs.webProfile) WebIdentity.discard(profile)
+            DiagLog.i("account: ${info.login}, client ${info.clientId}, ${if (info.expiresInSec == 0L) "never expires" else "expires in ${info.expiresInSec}s"}${if (added) ", added" else ", signed in again"}")
+            MiningNotifications.clearSignInNeeded(getApplication(), account.key)
+            pendingKey = null
+            pendingProfile = null
+            reauthKey = null
+            registry.select(account.key)
+            if (added && registry.accounts.value.size > 1) _added.value = account.key
+            onAccountChanged()
+            MinerService.reconcile(getApplication())
+        }.onFailure { e ->
+            DiagLog.i("account: validate failed: ${e.message}")
+            _account.value = accountState(error = e.message)
+            abandonSignIn()
+        }
+    }
+
     private var mintHost: CompletableDeferred<WebView>? = null
 
     /** Called by the screen once the on-screen mint WebView exists. */
@@ -208,14 +439,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         mintHost?.complete(view)
     }
 
+    /** The WebView profile an on-screen mint for the current account must use. */
+    val mintProfile: String? get() = acct?.prefs?.webProfile
+
     private val _inventory = MutableStateFlow(InventoryState())
     val inventory: StateFlow<InventoryState> = _inventory
 
-    private val _themeMode = MutableStateFlow(prefs.themeMode)
+    private val _themeMode = MutableStateFlow(settings.themeMode)
     val themeMode: StateFlow<String> = _themeMode
 
     fun setThemeMode(mode: String) {
-        prefs.themeMode = mode
+        settings.themeMode = mode
         _themeMode.value = mode
         applyNightMode(getApplication(), mode)
         DiagLog.i("appearance: theme $mode")
@@ -224,29 +458,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _mining = MutableStateFlow(loadMining())
     val mining: StateFlow<MiningSettings> = _mining
 
-    private fun loadMining() = MiningSettings(prefs.twoChannels, prefs.onlyCharging, prefs.onlyWifi, prefs.mineUnlinked)
+    private fun loadMining(): MiningSettings {
+        val p = acct?.prefs
+        return MiningSettings(
+            twoChannels = p?.twoChannels ?: false,
+            onlyCharging = settings.onlyCharging,
+            onlyWifi = settings.onlyWifi,
+            mineUnlinked = p?.mineUnlinked ?: true,
+            enabled = p?.miningEnabled ?: true,
+            maxMining = settings.maxMining,
+        )
+    }
 
     fun setMineUnlinked(on: Boolean) {
-        prefs.mineUnlinked = on
-        DiagLog.i("mining: mine campaigns needing an account link = $on")
+        acct?.prefs?.mineUnlinked = on
+        DiagLog.i("mining: ${acct} mine campaigns needing an account link = $on")
         _mining.value = loadMining()
     }
 
     fun setTwoChannels(on: Boolean) {
-        prefs.twoChannels = on
-        DiagLog.i("mining: two channels = $on")
+        acct?.prefs?.twoChannels = on
+        DiagLog.i("mining: ${acct} two channels = $on")
         _mining.value = loadMining()
     }
 
     fun setOnlyCharging(on: Boolean) {
-        prefs.onlyCharging = on
+        settings.onlyCharging = on
         DiagLog.i("mining: only while charging = $on")
         WakeWorker.schedule(getApplication())
         _mining.value = loadMining()
     }
 
     fun setOnlyWifi(on: Boolean) {
-        prefs.onlyWifi = on
+        settings.onlyWifi = on
         DiagLog.i("mining: only on Wi-Fi = $on")
         WakeWorker.schedule(getApplication())
         _mining.value = loadMining()
@@ -257,55 +501,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Rewards on the account (Inventory gameEventDrops); PocketDrop's own claims come from ClaimLog. */
     fun refreshRewards() = viewModelScope.launch {
-        if (prefs.authToken == null || _rewards.value.loading) return@launch
+        val a = acct ?: return@launch
+        if (a.prefs.authToken == null || _rewards.value.loading) return@launch
         _rewards.value = _rewards.value.copy(loading = true, error = null)
-        val result = runCatching { api.rewards() }
+        val result = runCatching { a.api.rewards() }
+        if (acct?.key != a.key) return@launch
         _rewards.value = RewardsState(
             account = result.getOrDefault(_rewards.value.account),
             loading = false,
             error = result.exceptionOrNull()?.message,
             updatedAt = if (result.isSuccess) System.currentTimeMillis() else _rewards.value.updatedAt,
         )
-        DiagLog.i("rewards: ${result.map { "${it.size} on the account" }.getOrElse { "failed: ${it.message}" }}")
+        DiagLog.i("rewards: ${a}: ${result.map { "${it.size} on the account" }.getOrElse { "failed: ${it.message}" }}")
     }
 
-    private val _dynamicColor = MutableStateFlow(prefs.dynamicColor)
+    private val _dynamicColor = MutableStateFlow(settings.dynamicColor)
     val dynamicColor: StateFlow<Boolean> = _dynamicColor
 
     /** Which watched game a Twitch reward campaign counts for ("" = none, don't mine it). */
     fun setRewardGame(rewardId: String, gameName: String) {
-        prefs.rewardGames = prefs.rewardGames + (rewardId to gameName)
-        DiagLog.i("games: reward $rewardId now counts for ${gameName.ifEmpty { "nothing" }}")
+        val prefs = acct?.prefs ?: return
+        prefs.locked { prefs.rewardGames = prefs.rewardGames + (rewardId to gameName) }
+        DiagLog.i("games: ${acct}: reward $rewardId now counts for ${gameName.ifEmpty { "nothing" }}")
     }
 
     fun setDynamicColor(on: Boolean) {
-        prefs.dynamicColor = on
+        settings.dynamicColor = on
         _dynamicColor.value = on
     }
 
     /** Loads the inventory for the home screen (the miner publishes its own copy while running). */
     fun refreshInventory() {
-        if (prefs.authToken == null || _inventory.value.loading) return
+        val a = acct ?: return
+        if (a.prefs.authToken == null || _inventory.value.loading) return
         _inventory.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
-            runCatching { api.inventoryCampaigns() }
+            val result = runCatching { a.api.inventoryCampaigns() }
+            if (acct?.key != a.key) return@launch
+            result
                 .onSuccess { list -> _inventory.value = InventoryState(campaigns = list, updatedAt = System.currentTimeMillis()) }
                 .onFailure { e -> _inventory.update { it.copy(loading = false, error = e.message) } }
         }
     }
 
-    /** First run after sign-in: fetch the game list quietly so the picker is ready. */
-    private fun warmUpAfterSignIn() {
+    /** After a sign-in or switching account: fetch the game list quietly so the picker is ready. */
+    private fun warmUp() {
+        val prefs = acct?.prefs ?: return
+        if (prefs.authToken == null) return
         refreshInventory()
-        autoMineCheck("signed in")
         if (prefs.gameCatalog.isEmpty() || System.currentTimeMillis() - prefs.gameCatalogAt > 6 * 60 * 60 * 1000L) {
             refreshGameCatalog()
         }
     }
 
-    init {
-        // Posted (not immediate) so it runs after every property below is initialised.
-        if (prefs.authToken != null) viewModelScope.launch(Dispatchers.Main) { warmUpAfterSignIn() }
+    /** Everything on screen follows the current account. */
+    private fun onAccountChanged() {
+        _current.value = acct
+        _account.value = accountState()
+        _integrity.update { loadIntegrity(it.page, it.surface) }
+        _games.value = loadGames()
+        _mining.value = loadMining()
+        _inventory.value = InventoryState()
+        _rewards.value = RewardsState()
+        _gate.value = GateState()
+        warmUp()
     }
 
     private val _deviceLogin = MutableStateFlow(DeviceLoginState())
@@ -315,29 +574,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _gate = MutableStateFlow(GateState())
     val gate: StateFlow<GateState> = _gate
 
-    /** Called after LoginActivity (or a pasted token) stored a token: confirm it with Twitch. */
-    fun onTokenStored() = viewModelScope.launch {
-        val token = prefs.authToken ?: return@launch
-        _account.update { it.copy(busy = true, error = null) }
-        runCatching { api.validate(token) }
-            .onSuccess { info ->
-                prefs.login = info.login
-                prefs.userId = info.userId
-                prefs.clientId = info.clientId
-                DiagLog.i("account: ${info.login}, client ${info.clientId}, ${if (info.expiresInSec == 0L) "never expires" else "expires in ${info.expiresInSec}s"}")
-                _account.value = AccountState(login = info.login, clientId = info.clientId)
-                warmUpAfterSignIn()
+    init {
+        // Posted (not immediate) so it runs after every property is initialised.
+        viewModelScope.launch(Dispatchers.Main) {
+            var last: String? = "\u0000"
+            registry.currentKey.collect { key ->
+                if (key != last) {
+                    last = key
+                    onAccountChanged()
+                }
             }
-            .onFailure { e ->
-                DiagLog.i("account: validate failed: ${e.message}")
-                prefs.authToken = null
-                _account.value = AccountState(error = e.message)
-            }
+        }
+        viewModelScope.launch(Dispatchers.Main) {
+            // Clear out profiles of sign-ins that never finished (the app was closed mid-way).
+            WebIdentity.sweep(registry.accounts.value.mapNotNull { it.prefs.webProfile }.toSet())
+        }
     }
 
     /** Twitch's device-code flow: no embedded login page; the code is entered in any browser. */
-    fun startDeviceLogin(client: DeviceClient) {
+    fun startDeviceLogin(client: DeviceClient, reauth: String? = null) {
         deviceLoginJob?.cancel()
+        prepareSignIn(reauth)
+        val key = pendingKey ?: return
+        val api = (registry.get(key) ?: registry.draft(key)).api
         _deviceLogin.value = DeviceLoginState(busy = true)
         deviceLoginJob = viewModelScope.launch {
             val code = runCatching { api.startDeviceLogin(client) }.getOrElse { e ->
@@ -352,8 +611,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val token = runCatching { api.pollDeviceLogin(code) }.getOrNull() ?: continue
                 DiagLog.i("device login (${client.label}): activated")
                 _deviceLogin.value = DeviceLoginState()
-                prefs.authToken = token
-                onTokenStored()
+                completeSignIn(token, deviceId = null)
                 return@launch
             }
             _deviceLogin.value = DeviceLoginState(error = "Code expired, try again")
@@ -365,26 +623,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _deviceLogin.value = DeviceLoginState()
     }
 
-    fun pasteToken(token: String) {
-        prefs.authToken = token.trim().removePrefix("OAuth ").removePrefix("oauth:")
-        onTokenStored()
-    }
-
-    fun signOut() {
-        prefs.signOut()
-        CookieManager.getInstance().removeAllCookies(null)
-        _account.value = AccountState()
-        _integrity.update { IntegrityState(page = it.page, surface = it.surface) }
-        _gate.value = GateState()
-        _inventory.value = InventoryState()
-        DiagLog.i("account: signed out")
+    fun pasteToken(token: String, reauth: String? = null) {
+        _addOpen.value = false
+        prepareSignIn(reauth)
+        completeSignIn(token.trim().removePrefix("OAuth ").removePrefix("oauth:"), deviceId = null)
     }
 
     fun setMintPage(p: MintPage) = _integrity.update { it.copy(page = p) }
     fun setMintSurface(s: MintSurface) = _integrity.update { it.copy(surface = s) }
 
     fun mint() {
-        if (prefs.authToken == null) {
+        val prefs = acct?.prefs?.takeIf { it.authToken != null } ?: run {
             _integrity.update { it.copy(error = "Sign in first") }
             return
         }
@@ -406,6 +655,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             MintSurface.Offscreen -> viewModelScope.launch {
                 val view = WebView(getApplication<Application>())
+                WebIdentity.attach(view, prefs.webProfile)
                 // Never attached to a window; give it a phone-sized layout so the page has a viewport.
                 view.measure(1080, 2400)
                 view.layout(0, 0, 1080, 2400)
@@ -420,8 +670,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Runs on the main thread with a WebView supplied by the screen or by [mint]. */
     suspend fun runMint(view: WebView) {
+        val a = acct ?: run {
+            _integrity.update { it.copy(busy = false, pendingVisibleMint = null, error = "Sign in first") }
+            return
+        }
+        val prefs = a.prefs
         val state = _integrity.value
-        val site = api.defaultOrigin().url
+        val site = a.api.defaultOrigin().url
         DiagLog.i("mint: start (${state.page.label}, ${state.surface.label}, $site, client ${prefs.clientId})")
         val token = prefs.authToken ?: run {
             _integrity.update { it.copy(busy = false, pendingVisibleMint = null, error = "Sign in first") }
@@ -433,7 +688,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             "Client-Session-Id" to prefs.sessionId,
         )
         val result = runCatching {
-            IntegrityMinter(view).mint(
+            WebIdentity.lock.withLock {
+            IntegrityMinter(view, WebIdentity.cookies(prefs.webProfile)).mint(
                 page = state.page,
                 siteUrl = site,
                 authToken = token,
@@ -443,6 +699,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 scriptUrl = prefs.kasadaScriptUrl,
                 probeQuery = Queries.dashboard(),
             )
+            }
         }
         result.onSuccess { t: IntegrityToken ->
             prefs.integrityToken = t.token
@@ -464,6 +721,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * at all?), then the dashboard without/with the integrity token, claiming each site origin.
      */
     fun runGateTest() = viewModelScope.launch {
+        val a = acct ?: return@launch
+        val prefs = a.prefs
+        val api = a.api
         _gate.value = GateState(busy = true)
         val rows = mutableListOf<GateResult>()
         var campaigns: List<Campaign>? = null
@@ -508,6 +768,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun inventoryOnce() = viewModelScope.launch {
+        val api = acct?.api ?: return@launch
         runCatching { withContext(Dispatchers.IO) { api.inventory() } }
             .onSuccess { drops ->
                 DiagLog.i("inventory: ${drops.size} drops")

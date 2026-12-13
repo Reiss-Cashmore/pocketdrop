@@ -1,6 +1,7 @@
 package dev.dropspike.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import dev.dropspike.twitch.RewardCampaign
 import dev.dropspike.twitch.WatchedGame
@@ -9,11 +10,38 @@ import org.json.JSONObject
 import java.util.UUID
 
 /**
- * App-private settings. The Twitch sign-in and integrity tokens are encrypted with a
- * Keystore key ([SecureStore]); everything else is plain.
+ * One Twitch account's settings and mining memory, in its own file (`acct_<key>`). The sign-in
+ * and integrity tokens are encrypted with that account's own Keystore key ([SecureStore.forAccount]);
+ * everything else is plain. Phone-wide settings (charger and Wi-Fi rules, theme, …) are read
+ * through to the shared [AppSettings], so code that only has an account's prefs still sees them.
+ *
+ * [key] is a local id that never changes, unlike the Twitch login.
  */
-class Prefs(context: Context) {
-    private val sp = context.getSharedPreferences("dropspike", Context.MODE_PRIVATE)
+class Prefs(context: Context, val key: String, val settings: AppSettings) {
+    private val sp: SharedPreferences = context.getSharedPreferences(fileName(key), Context.MODE_PRIVATE)
+    private val store = SecureStore.forAccount(key)
+
+    /** Runs [block] with this account's settings locked, for read-change-write updates. */
+    fun <T> locked(block: () -> T): T = synchronized(this, block)
+
+    /** WebView profile holding this account's twitch.tv cookies; null = the shared cookie jar. */
+    var webProfile: String?
+        get() = sp.getString("web_profile", null)
+        set(v) = sp.edit { putString("web_profile", v) }
+
+    /** Mine this account when mining runs (the account's switch). */
+    var miningEnabled: Boolean
+        get() = sp.getBoolean("mining_enabled", true)
+        set(v) = sp.edit { putBoolean("mining_enabled", v) }
+
+    /** Twitch rejected the sign-in; the account stays stopped until signed in again. */
+    var needsSignIn: Boolean
+        get() = sp.getBoolean("needs_sign_in", false)
+        set(v) = sp.edit { putBoolean("needs_sign_in", v) }
+
+    var addedAt: Long
+        get() = sp.getLong("added_at", 0L)
+        set(v) = sp.edit { putLong("added_at", v) }
 
     var authToken: String?
         get() = secret("auth_token")
@@ -50,21 +78,21 @@ class Prefs(context: Context) {
         set(v) = sp.edit { putLong("integrity_expiry", v) }
 
     var kasadaScriptUrl: String
-        get() = sp.getString("kasada_url", null) ?: DEFAULT_KASADA_URL
-        set(v) = sp.edit { putString("kasada_url", v) }
+        get() = settings.kasadaScriptUrl
+        set(v) { settings.kasadaScriptUrl = v }
 
     // Background-session bookkeeping, so a process kill by the OS is visible afterwards.
     var sessionActive: Boolean
-        get() = sp.getBoolean("session_active", false)
-        set(v) = sp.edit { putBoolean("session_active", v) }
+        get() = settings.sessionActive
+        set(v) { settings.sessionActive = v }
 
     var sessionStartedAt: Long
-        get() = sp.getLong("session_started", 0L)
-        set(v) = sp.edit { putLong("session_started", v) }
+        get() = settings.sessionStartedAt
+        set(v) { settings.sessionStartedAt = v }
 
     var lastTickAt: Long
-        get() = sp.getLong("last_tick", 0L)
-        set(v) = sp.edit { putLong("last_tick", v) }
+        get() = settings.lastTickAt
+        set(v) { settings.lastTickAt = v }
 
     /** Games to prefer when mining, in the user's order. */
     var watchedGames: List<WatchedGame>
@@ -144,8 +172,8 @@ class Prefs(context: Context) {
 
     /** Background check interval in minutes; 0 = off. */
     var wakeIntervalMin: Int
-        get() = sp.getInt("wake_interval", 0)
-        set(v) = sp.edit { putInt("wake_interval", v) }
+        get() = settings.wakeIntervalMin
+        set(v) { settings.wakeIntervalMin = v }
 
     /** Start mining without a tap whenever the app wakes (background check, app opened, reboot, update). */
     var autoMine: Boolean
@@ -172,18 +200,18 @@ class Prefs(context: Context) {
 
     /** Only mine while the phone is charging. */
     var onlyCharging: Boolean
-        get() = sp.getBoolean("only_charging", false)
-        set(v) = sp.edit { putBoolean("only_charging", v) }
+        get() = settings.onlyCharging
+        set(v) { settings.onlyCharging = v }
 
     /** Only mine on Wi-Fi (or Ethernet), never mobile data. */
     var onlyWifi: Boolean
-        get() = sp.getBoolean("only_wifi", false)
-        set(v) = sp.edit { putBoolean("only_wifi", v) }
+        get() = settings.onlyWifi
+        set(v) { settings.onlyWifi = v }
 
     /** App theme: "system", "light" or "dark". */
     var themeMode: String
-        get() = sp.getString("theme_mode", null) ?: "system"
-        set(v) = sp.edit { putString("theme_mode", v) }
+        get() = settings.themeMode
+        set(v) { settings.themeMode = v }
 
     /**
      * Drops Twitch keeps accepting claims for but never marks claimed: drop id → [attempts,
@@ -242,13 +270,13 @@ class Prefs(context: Context) {
 
     /** Sort order of the game picker (a GamePicker sort name). */
     var pickerSort: String
-        get() = sp.getString("picker_sort", null) ?: ""
-        set(v) = sp.edit { putString("picker_sort", v) }
+        get() = settings.pickerSort
+        set(v) { settings.pickerSort = v }
 
     /** Material You wallpaper colours instead of the PocketDrop palette. */
     var dynamicColor: Boolean
-        get() = sp.getBoolean("dynamic_color", false)
-        set(v) = sp.edit { putBoolean("dynamic_color", v) }
+        get() = settings.dynamicColor
+        set(v) { settings.dynamicColor = v }
 
     var lastWakeCheck: String
         get() = sp.getString("last_wake_check", null).orEmpty()
@@ -260,6 +288,16 @@ class Prefs(context: Context) {
             remove("integrity_token"); remove("integrity_token_enc"); remove("integrity_expiry")
         }
         secrets.clear()
+    }
+
+    /** Writes a fresh sign-in: token, its client, and who it belongs to. */
+    fun storeSignIn(token: String, clientId: String, login: String, userId: String) {
+        clearIntegrity()
+        authToken = token
+        this.clientId = clientId
+        this.login = login
+        this.userId = userId
+        needsSignIn = false
     }
 
     fun clearIntegrity() {
@@ -274,7 +312,7 @@ class Prefs(context: Context) {
 
     private fun secret(name: String): String? {
         secrets[name]?.let { return it }
-        sp.getString("${name}_enc", null)?.let { enc -> return SecureStore.decrypt(enc)?.also { secrets[name] = it } }
+        sp.getString("${name}_enc", null)?.let { enc -> return store.decrypt(enc)?.also { secrets[name] = it } }
         val legacy = sp.getString(name, null) ?: return null
         setSecret(name, legacy)
         DiagLog.i("prefs: moved $name into encrypted storage")
@@ -284,7 +322,7 @@ class Prefs(context: Context) {
     private fun setSecret(name: String, value: String?) = sp.edit {
         if (value == null) { secrets.remove(name) } else { secrets[name] = value }
         remove(name)
-        if (value == null) remove("${name}_enc") else putString("${name}_enc", SecureStore.encrypt(value))
+        if (value == null) remove("${name}_enc") else putString("${name}_enc", store.encrypt(value))
     }
 
     private fun encodeGames(games: List<WatchedGame>) = JSONArray().apply {
@@ -309,6 +347,22 @@ class Prefs(context: Context) {
     }.getOrDefault(emptyList())
 
     companion object {
+        fun fileName(key: String) = "acct_$key"
+
+        /** Encrypted values, stored as "<name>_enc". */
+        val SECRETS = listOf("auth_token", "integrity_token")
+
+        /**
+         * Everything in the old single-account file that belongs to the account, for the one-time
+         * move into its own file (AccountRegistry.migrateLegacy).
+         */
+        val ACCOUNT_KEYS = listOf(
+            "client_id", "login", "user_id", "device_id", "integrity_expiry",
+            "watched_games", "game_catalog", "game_catalog_at", "reward_campaigns", "reward_state", "reward_games",
+            "only_watched", "auto_mine", "auto_mine_paused_until", "two_channels", "mine_unlinked",
+            "stuck_claims", "not_counting", "all_earned", "channel_only", "last_wake_check",
+        )
+
         const val WEB_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 
         // Same Kasada loader Streamlink injects (plugins/twitch.py, TwitchClientIntegrity).

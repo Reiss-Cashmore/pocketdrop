@@ -31,56 +31,52 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
     override suspend fun doWork(): Result {
         val app = DropSpikeApp.instance
-        val prefs = app.prefs
+        val settings = app.settings
         val stamp = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
-        val trigger = inputData.getString(KEY_TRIGGER) ?: "every ${prefs.wakeIntervalMin} min"
-        DiagLog.i("wake: check started ($trigger, attempt $runAttemptCount, auto mine ${if (prefs.autoMine) "on" else "off"}, id ${id.toString().take(8)})")
+        val trigger = inputData.getString(KEY_TRIGGER) ?: "every ${settings.wakeIntervalMin} min"
+        val accounts = app.accounts.accounts.value.filter { it.signedIn && it.prefs.miningEnabled }
+        DiagLog.i("wake: check started ($trigger, attempt $runAttemptCount, ${accounts.size} account(s) to check, id ${id.toString().take(8)})")
         SystemInfo.power(applicationContext).filter { it.first.startsWith("Battery") || it.first.startsWith("App standby") || it.first.startsWith("Device idle") }
             .forEach { (k, v) -> DiagLog.i("wake: $k = $v") }
-        if (prefs.authToken == null) {
-            DiagLog.i("wake: not signed in, skipping")
+        if (accounts.isEmpty()) {
+            DiagLog.i("wake: no account signed in and switched on, skipping")
             return Result.success()
         }
-        Conditions.blocked(applicationContext, prefs)?.let {
+        Conditions.blocked(applicationContext, settings)?.let {
             DiagLog.i("wake: $it, skipping")
-            prefs.lastWakeCheck = "$stamp · $it"
+            accounts.forEach { a -> a.prefs.lastWakeCheck = "$stamp · $it" }
             return Result.success()
         }
-        if (MinerState.status.value.running) {
+        if (MinerState.service.value.running) {
             DiagLog.i("wake: already mining, nothing to do")
-            prefs.lastWakeCheck = "$stamp · already mining"
+            accounts.forEach { a -> a.prefs.lastWakeCheck = "$stamp · already mining" }
             return Result.success()
         }
+        // Accounts auto mine may start come first; the rest only get a "drops available" notice.
+        val auto = AutoMine.autoAccounts()
+        val manual = accounts.filter { a -> auto.none { it.key == a.key } }
         val found = try {
-            Miner(applicationContext, prefs, app.api).hasWork()
+            AutoMine.firstWork(applicationContext, auto + manual, stamp, trigger)
         } catch (e: kotlinx.coroutines.CancellationException) {
             DiagLog.w("wake: check stopped by the system (stop reason ${if (Build.VERSION.SDK_INT >= 31) stopReason else "?"})")
             throw e
-        } catch (e: Exception) {
-            prefs.lastWakeCheck = "$stamp · check failed: ${e.message}"
-            DiagLog.i("wake: check failed: ${e.message}")
-            return Result.retry()
         }
         if (found == null) {
-            prefs.lastWakeCheck = "$stamp · nothing live"
-            DiagLog.i("wake: nothing to mine")
+            DiagLog.i("wake: nothing to mine on any account")
             return Result.success()
         }
-        if (prefs.autoMine && AutoMine.paused(prefs)) {
-            prefs.lastWakeCheck = "$stamp · $found · paused after Stop"
-            DiagLog.i("wake: $found → auto mine paused after Stop, not starting")
+        val (account, what) = found
+        if (auto.none { it.key == account.key }) {
+            val why = if (account.prefs.autoMine) "paused after Stop" else "auto mine off"
+            account.prefs.lastWakeCheck = "$stamp · $what · $why, sent notification"
+            DiagLog.i("wake: $account, $what → $why, notifying")
+            notifyAvailable("$account: $what")
             return Result.success()
         }
-        if (!prefs.autoMine) {
-            prefs.lastWakeCheck = "$stamp · $found · auto mine off, sent notification"
-            DiagLog.i("wake: $found → auto mine is off, notifying")
-            notifyAvailable(found)
-            return Result.success()
-        }
-        val started = runCatching { MinerService.start(applicationContext, reason = "wake check ($trigger): $found") }
-        prefs.lastWakeCheck = "$stamp · $found · ${if (started.isSuccess) "started mining" else "sent notification"}"
-        DiagLog.i("wake: $found → ${started.exceptionOrNull()?.let { "start blocked (${it.javaClass.simpleName}), notifying" } ?: "started mining"}")
-        if (started.isFailure) notifyAvailable(found)
+        val started = runCatching { MinerService.start(applicationContext, reason = "wake check ($trigger): $account, $what") }
+        account.prefs.lastWakeCheck = "$stamp · $what · ${if (started.isSuccess) "started mining" else "sent notification"}"
+        DiagLog.i("wake: $account, $what → ${started.exceptionOrNull()?.let { "start blocked (${it.javaClass.simpleName}), notifying" } ?: "started mining"}")
+        if (started.isFailure) notifyAvailable("$account: $what")
         return Result.success()
     }
 
@@ -117,7 +113,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
         /** (Re)schedule for the saved interval, or cancel when it is 0. */
         fun schedule(context: Context) {
-            val prefs = DropSpikeApp.instance.prefs
+            val prefs = DropSpikeApp.instance.settings
             val minutes = prefs.wakeIntervalMin
             val wm = WorkManager.getInstance(context)
             if (minutes <= 0) {
