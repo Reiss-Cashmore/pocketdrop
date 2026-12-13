@@ -88,6 +88,13 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
 
     private fun usable(login: String) = (badChannels[login] ?: 0L) < System.currentTimeMillis()
 
+    /**
+     * Game key → channels in a row that stopped crediting it, with no credit in between. One stalled
+     * channel only skips that channel; the game itself cools down from the second (Dec 2026: Tarkov, the
+     * user's first game, was dropped for 30 min after one channel stalled while 900+ others could count it).
+     */
+    private val stalls = mutableMapOf<String, Int>()
+
     /** When the reward campaign list was last refreshed from here (see [refreshRewardsIfStale]). */
     private var rewardsRefreshedAt = 0L
 
@@ -195,7 +202,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
 
         // Credit check per channel: did the game's unclaimed minutes go up since the last reading?
         for (slot in slots.toList()) {
-            val reason = checkCredit(slot, campaigns)
+            val reason = checkCredit(slot, campaigns) ?: higherReady(slot)
             if (reason != null) {
                 DiagLog.i("miner: leaving ${slot.target.stream.login} (${slot.target.game.name}): $reason")
                 slots.remove(slot)
@@ -333,7 +340,10 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
                 )
             }
         }
-        if (slot.credited) creditedOn[key(t.game)] = t.stream.login
+        if (slot.credited) {
+            creditedOn[key(t.game)] = t.stream.login
+            stalls.remove(key(t.game))
+        }
         slot.withoutCredit = if (slot.credited) 0 else slot.withoutCredit + 1
         if (started || live != null) uncounted.remove(key(t.game)) else uncounted[key(t.game)] = (uncounted[key(t.game)] ?: 0) + 1
         DiagLog.i(
@@ -397,9 +407,16 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         return when {
             // Twitch credits in bursts (sometimes 6+ minutes apart), so give it a while before giving up.
             (started || live != null) && slot.withoutCredit >= NO_CREDIT_LIMIT -> "no progress in $NO_CREDIT_LIMIT min".also {
-                cooldown[key(t.game)] = System.currentTimeMillis() + COOLDOWN_MS
+                val k = key(t.game)
+                val streak = (stalls[k] ?: 0) + 1
+                stalls[k] = streak
                 badChannels[t.stream.login] = System.currentTimeMillis() + BAD_CHANNEL_MS
-                DiagLog.i("miner: skipping ${t.stream.login} for ${t.game.name} until ${SystemInfo.time(badChannels.getValue(t.stream.login))}; other channels are still tried")
+                if (streak >= STALLS_BEFORE_COOLDOWN) {
+                    cooldown[k] = System.currentTimeMillis() + COOLDOWN_MS
+                    DiagLog.i("miner: skipping ${t.stream.login}; ${t.game.name} stalled on $streak channels in a row, so it rests until ${SystemInfo.time(cooldown.getValue(k))}")
+                } else {
+                    DiagLog.i("miner: skipping ${t.stream.login} for ${t.game.name} until ${SystemInfo.time(badChannels.getValue(t.stream.login))}; trying another of its channels")
+                }
             }
             // Everything for this game is earned (and it isn't just not started yet).
             hasCampaign(campaigns, t.game) && !hasOpenDrops(campaigns, t.game) && live == null -> "all drops earned"
@@ -407,6 +424,19 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             slot.onTarget >= 30 -> "periodic re-check"
             else -> null
         }
+    }
+
+    /**
+     * Leave a game when one higher in the user's order has come off its cooldown while this one was being
+     * watched, rather than staying up to 30 min (Dec 2026: Warhammer, 25th, kept the slot after Tarkov's
+     * cooldown ended). Fires once per cooldown: a slot started after it ended doesn't see it.
+     */
+    private fun higherReady(slot: Slot): String? {
+        val now = System.currentTimeMillis()
+        val order = prefs.watchedGames
+        val mine = order.indexOfFirst { key(it) == key(slot.target.game) }.let { if (it < 0) order.size else it }
+        val back = order.take(mine).firstOrNull { g -> cooldown[key(g)]?.let { it in slot.since..now } == true } ?: return null
+        return "${back.name} is higher in your list and can be tried again"
     }
 
     /**
@@ -717,7 +747,18 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             list
         }
         if (acl.isNotEmpty()) {
-            DiagLog.i("miner: ${game.name}: campaign restricted to ${acl.size} channel(s), checking ${acl.take(15).joinToString()}")
+            // A long list (Tarkov, Dec 2026: 953 channels) is mostly offline, and only 15 are probed: first
+            // look for allowed channels among the game's live drops-enabled ones.
+            if (acl.size > 15) {
+                val allowed = acl.map { it.lowercase() }.toSet()
+                val live = runCatching { api.liveStreams(game, limit = 100) }.getOrNull().orEmpty()
+                    .filter { it.login.lowercase() in allowed && usable(it.login) && game.matches(it.gameId, it.gameName) }
+                if (live.isNotEmpty()) {
+                    DiagLog.i("miner: ${game.name}: ${live.size} of its ${acl.size} allowed channel(s) live in the directory: ${live.take(3).joinToString { "${it.login}/${it.viewers}" }}")
+                    return live.first()
+                }
+            }
+            DiagLog.i("miner: ${game.name}: campaign restricted to ${acl.size} channel(s), checking ${acl.filter(::usable).take(15).joinToString()}")
             for (login in acl.filter(::usable).take(15)) {
                 val s = runCatching { api.streamInfo(login) }.getOrNull()
                 if (s == null) continue
@@ -868,6 +909,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         private fun key(g: WatchedGame) = g.id.ifEmpty { g.name.lowercase() }
 
         private const val NO_CREDIT_LIMIT = 10
+        private const val STALLS_BEFORE_COOLDOWN = 2
         private const val NOT_COUNTING_LIMIT = 30
         private const val NOT_COUNTING_RETRY_MS = 6 * 60 * 60 * 1000L
         private const val ALL_EARNED_RETRY_MS = 12 * 60 * 60 * 1000L
