@@ -95,6 +95,9 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
      */
     private val stalls = mutableMapOf<String, Int>()
 
+    /** Game key → (unclaimed minutes it last stalled at, rests in a row at those minutes). */
+    private val stalledAt = mutableMapOf<String, Pair<Int, Int>>()
+
     /** When the reward campaign list was last refreshed from here (see [refreshRewardsIfStale]). */
     private var rewardsRefreshedAt = 0L
 
@@ -414,6 +417,16 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
                 return "finished drop waiting to be claimed on Twitch"
             }
         }
+        if (started && slot.withoutCredit == SESSION_CHECK_AT) {
+            // Twitch can stop one minute short of a drop (Escape from Tarkov: 479/480 in Oct 2026, 59/60 for
+            // 50 min on three channels in Dec 2026). Try claiming it; nothing else moves until it's done.
+            val short = campaigns.filter { t.game.matches(it.gameId, it.gameName) }
+                .flatMap { c -> openDrops(c).filter { it.minutes == it.required - 1 }.map { c to it } }
+            for ((c, d) in short) {
+                DiagLog.i("miner: ${t.game.name} · ${d.name} is stuck at ${d.minutes}/${d.required}; trying to claim it")
+                if (claimDirect(c, d)) return "claimed ${d.name} one minute short"
+            }
+        }
         if (slot.withoutCredit == SESSION_CHECK_AT || slot.withoutCredit == SESSION_CHECK_AT * 2) {
             // Is Twitch still counting towards something else, e.g. a finished drop (the 4171/30 case)?
             val check = session ?: runCatching { api.currentDrop(t.stream.channelId) }
@@ -466,7 +479,12 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
                 stalls[k] = streak
                 badChannels[t.stream.login] = System.currentTimeMillis() + BAD_CHANNEL_MS
                 if (streak >= STALLS_BEFORE_COOLDOWN) {
-                    cooldown[k] = System.currentTimeMillis() + COOLDOWN_MS
+                    // Stalled again at the same progress: Twitch isn't going to move it soon, so each
+                    // rest doubles (30 min, 1 h, 2 h, 4 h) instead of coming back every 30 min to wait
+                    // another 20 (Dec 2026: Tarkov at 59/60 pulled the miner off games that were counting).
+                    val again = stalledAt[k]?.takeIf { it.first == minutes }?.second?.plus(1) ?: 0
+                    stalledAt[k] = minutes to again
+                    cooldown[k] = System.currentTimeMillis() + COOLDOWN_MS * (1L shl again.coerceAtMost(3))
                     DiagLog.i("miner: skipping ${t.stream.login}; ${t.game.name} stalled on $streak channels in a row, so it rests until ${SystemInfo.time(cooldown.getValue(k))}")
                 } else {
                     DiagLog.i("miner: skipping ${t.stream.login} for ${t.game.name} until ${SystemInfo.time(badChannels.getValue(t.stream.login))}; trying another of its channels")
