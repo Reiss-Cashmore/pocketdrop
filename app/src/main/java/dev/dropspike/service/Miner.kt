@@ -104,6 +104,21 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
      */
     private val uncounted = mutableMapOf<String, Int>()
 
+    /** Finished drops of other games Twitch's session keeps reporting, logged once each. */
+    private val leftoverSessions = mutableSetOf<String>()
+
+    /** Drop id → minutes at the last inventory reading, to spot credit for games not watched here. */
+    private var dropMinutes: Map<String, Int> = emptyMap()
+
+    /** Game key → when it was last watched here. */
+    private val recentlyWatched = mutableMapOf<String, Long>()
+
+    /** Game key → when credit elsewhere was last logged for it. */
+    private val elsewhereLoggedAt = mutableMapOf<String, Long>()
+
+    /** The last credit seen for a game not watched here, for the report. */
+    private var creditedElsewhere: String? = null
+
     /** Drop id → when we last tried to claim it outside the inventory (see claimDirect). */
     private val liveClaimAttempts = mutableMapOf<String, Long>()
 
@@ -166,6 +181,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
                         (RewardWatch.gameFor(r, prefs.watchedGames, prefs.rewardGames, st)?.name ?: "no game") +
                         (st?.let { " · session ${it.minutes}/${it.required}, today ${it.todayMinutes(now)} min, at ${SystemInfo.time(it.seenAt)}" + (if (it.pausedUntil > now) " · paused until ${SystemInfo.time(it.pausedUntil)} (${it.pauseReason})" else "") + " · days done ${it.doneDays.size}" } ?: "")
                 }.ifEmpty { "none" },
+                "Credited while not watched here (mined elsewhere?)" to (creditedElsewhere ?: "not seen"),
                 "Claims Twitch accepts but hasn't delivered" to prefs.stuckClaims.entries.joinToString { "${it.key.take(8)}… ×${it.value.first}" }.ifEmpty { "none" },
             )
     }
@@ -193,6 +209,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             return MinuteStatus.Failed to "Inventory failed: ${e.message}"
         }
         this.campaigns = withDiscovered(campaigns)
+        noteCreditElsewhere(campaigns)
         val openCount = campaigns.sumOf { openDrops(it).size }
         val doneUnclaimed = campaigns.sumOf { c -> c.drops.count { it.done && !it.claimed } }
         val channelCampaigns = campaigns.count { c -> c.drops.any { it.subOnly } }
@@ -265,6 +282,36 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             anyCredited -> MinuteStatus.Credited to note
             anySent -> MinuteStatus.Sent to note
             else -> MinuteStatus.Failed to note
+        }
+    }
+
+    /**
+     * Twitch credits a couple of streams per account at a time. If a game this account isn't watching
+     * here gains minutes, something else is mining the account (the other PocketDrop app, another
+     * device, a browser tab) and may be taking the credit from the game watched here. Dec 2026:
+     * Marathon went 170 → 180 while the beta watched Escape from Tarkov, which got nothing.
+     */
+    private fun noteCreditElsewhere(campaigns: List<InvCampaign>) {
+        val now = System.currentTimeMillis()
+        for (slot in slots) recentlyWatched[key(slot.target.game)] = now
+        val previous = dropMinutes
+        dropMinutes = campaigns.flatMap { c -> c.drops.filter { it.required > 0 }.map { it.id to it.minutes } }.toMap()
+        if (previous.isEmpty()) return
+        for (c in campaigns) {
+            // Credit can arrive minutes late, so a game watched here lately doesn't count.
+            val gameKey = c.gameId.ifEmpty { c.gameName.lowercase() }
+            val lately = recentlyWatched.entries.any { (k, at) -> now - at < RECENT_WATCH_MS && (k == gameKey || k == c.gameName.lowercase()) }
+            if (lately) continue
+            val gained = c.drops.firstOrNull { d -> d.required > 0 && (previous[d.id] ?: d.minutes) < d.minutes } ?: continue
+            if (now - (elsewhereLoggedAt[gameKey] ?: 0L) < ELSEWHERE_LOG_MS) continue
+            elsewhereLoggedAt[gameKey] = now
+            val what = "${c.gameName} · ${gained.name} ${previous[gained.id]} → ${gained.minutes}"
+            creditedElsewhere = "$what at ${SystemInfo.time(now)}"
+            DiagLog.w(
+                "miner: Twitch credited $what, which isn't being watched here: something else is mining this account " +
+                    "(the other PocketDrop app, another device or a browser tab). Twitch only counts a couple of streams " +
+                    "per account at a time, so the game watched here may get nothing",
+            )
         }
     }
 
@@ -373,7 +420,14 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             DiagLog.i("miner: ${slot.withoutCredit} min without credit on ${t.stream.login}; Twitch current drop session: ${check.getOrNull() ?: check.exceptionOrNull()?.message ?: "none"}")
             val s = check.getOrNull()
             val otherGame = s?.gameName?.let { !t.game.matches("", it) } == true
-            if (s != null && (s.stuck || otherGame)) {
+            // A long-finished drop of another game that Twitch never lets go of (Dec 2026: a Just Chatting
+            // drop at 4499/20, reported on every channel while GRAIN ROT credited normally) says nothing
+            // about this channel; the usual no-credit limits decide instead.
+            if (s != null && s.stuck && otherGame) {
+                if (leftoverSessions.add(s.dropId)) {
+                    DiagLog.i("miner: ignoring Twitch's leftover session ($s): it's another game's finished drop and doesn't stop ${t.game.name} counting")
+                }
+            } else if (s != null && (s.stuck || otherGame)) {
                 cooldown[key(t.game)] = System.currentTimeMillis() + COOLDOWN_MS
                 return if (s.stuck) "Twitch session stuck on a finished drop ($s)" else "Twitch is counting another game (${s.gameName})"
             }
@@ -917,5 +971,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         private const val CHANNEL_PROBES = 4
         private const val FINISHED_GRACE_MIN = 10
         private const val SESSION_CHECK_AT = 3
+        private const val RECENT_WATCH_MS = 15 * 60 * 1000L
+        private const val ELSEWHERE_LOG_MS = 60 * 60 * 1000L
     }
 }
