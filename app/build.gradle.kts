@@ -10,6 +10,8 @@ val beta = providers.gradleProperty("beta").isPresent
 android {
     namespace = "dev.dropspike"
     compileSdk = 37
+    // Unit tests (app/src/test) run against the release build CI ships.
+    testBuildType = "release"
 
     defaultConfig {
         applicationId = "dev.dropspike"
