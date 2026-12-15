@@ -28,9 +28,10 @@ import java.time.ZoneOffset
  * - The session not counting the reward for [UNRELATED_LIMIT] minutes pauses it for a while; afterwards
  *   the miner looks again, which is how a daily reset is noticed.
  *
- * The game comes from the campaign when Twitch names it (sitewide ones don't), else the user's choice,
- * else a game the session has confirmed, else a watched game the campaign text mentions (only a guess
- * to try first: it is dropped if the session doesn't confirm it).
+ * Rewards are opt-in: none is mined until the user picks the watched game it counts for. Many are
+ * sitewide (Pokémon, Dec 2026, counted on Special Events), and mining them unasked took time from the
+ * user's drops. [suggest] offers a game for the picker: the one Twitch names, else one the session has
+ * confirmed, else a watched game the campaign text mentions.
  */
 object RewardWatch {
 
@@ -93,20 +94,29 @@ object RewardWatch {
     fun active(r: RewardCampaign, now: Long = System.currentTimeMillis()) =
         r.watchGroups.isNotEmpty() && r.startsAtMs <= now && r.endsAtMs > now
 
-    /** The watched game [r] counts for, or null (see the class comment for the order). */
-    fun gameFor(r: RewardCampaign, games: List<WatchedGame>, overrides: Map<String, String>, state: State?): WatchedGame? {
-        fun named(name: String) = games.firstOrNull { compact(it.name) == compact(name) }
-        overrides[r.id]?.let { return if (it.isEmpty()) null else named(it) }
-        if (r.game.isNotBlank()) return named(r.game)
+    /** The watched game the user picked for [r], or null: rewards are only mined on a game the user chose. */
+    fun gameFor(r: RewardCampaign, games: List<WatchedGame>, overrides: Map<String, String>): WatchedGame? =
+        overrides[r.id]?.takeIf { it.isNotEmpty() }?.let { name -> games.firstOrNull { compact(it.name) == compact(name) } }
+
+    /**
+     * The game [r] most likely counts on, for the picker: Twitch's named game, else the game the session
+     * confirmed it on, else a watched game the campaign text mentions. The name may not be in [games]
+     * when Twitch names a game the user doesn't watch.
+     */
+    fun suggest(r: RewardCampaign, games: List<WatchedGame>, state: State?): String? {
+        fun named(name: String) = games.firstOrNull { compact(it.name) == compact(name) }?.name
+        if (r.game.isNotBlank()) return named(r.game) ?: r.game
         state?.game?.takeIf { it.isNotEmpty() }?.let { named(it)?.let { g -> return g } }
         val rejected = state?.rejected.orEmpty().map(::compact).toSet()
-        val text = compact("${r.name} ${r.summary}")
-        return games.firstOrNull { g -> compact(g.name) !in rejected && tokens(g.name).any { it in text } }
+        val text = compact("${r.name} ${r.brand} ${r.summary}")
+        return games.firstOrNull { g -> compact(g.name) !in rejected && tokens(g.name).any { it in text } }?.name
     }
 
-    /** Whether the game for [r] is a guess the session hasn't confirmed yet. */
-    fun isGuess(r: RewardCampaign, overrides: Map<String, String>, state: State?) =
-        r.id !in overrides && r.game.isBlank() && state?.game.isNullOrEmpty()
+    /** [games] for the picker, the [suggest]ed one first. */
+    fun pickerOrder(games: List<WatchedGame>, suggested: String?): List<WatchedGame> {
+        val top = suggested?.let { s -> games.firstOrNull { compact(it.name) == compact(s) } } ?: return games
+        return listOf(top) + games.filter { it !== top }
+    }
 
     /** Rewards to watch for now, in watch-list order. */
     fun due(prefs: Prefs, now: Long = System.currentTimeMillis()): List<Due> {
@@ -116,7 +126,7 @@ object RewardWatch {
         val overrides = prefs.rewardGames
         return prefs.rewardCampaigns
             .filter { active(it, now) && (states[it.id]?.pausedUntil ?: 0) <= now }
-            .mapNotNull { r -> gameFor(r, watched, overrides, states[r.id])?.let { Due(r, it, states[r.id]) } }
+            .mapNotNull { r -> gameFor(r, watched, overrides)?.let { Due(r, it, states[r.id]) } }
             .sortedBy { d -> watched.indexOfFirst { it.name == d.game.name } }
     }
 
@@ -134,7 +144,6 @@ object RewardWatch {
     ): Boolean {
         val dueHere = due(prefs, now).filter { it.game.name == game.name }
         if (dueHere.isEmpty()) return false
-        val overrides = prefs.rewardGames
         var stillDue = false
         for (d in dueHere) {
             val r = d.reward
@@ -163,15 +172,11 @@ object RewardWatch {
                     base!!.copy(minutes = counting.minutes, required = counting.required, seenAt = now, game = game.name, unrelated = 0, pauseReason = "")
                 }
                 st.unrelated + 1 >= UNRELATED_LIMIT -> {
-                    // Only reject a guessed game when nothing at all counted there; another drop counting
-                    // can hide the reward, so that just pauses it.
-                    val guess = isGuess(r, overrides, st) && session == null
                     DiagLog.i(
                         "rewards: ${r.name}: Twitch's session on ${game.name} didn't count it for $UNRELATED_LIMIT min (${session ?: "nothing counting"}); " +
-                            if (guess) "${game.name} was only a guess from the campaign text, dropping it" else "pausing it until ${SystemInfo.time(now + UNRELATED_PAUSE_MS)}",
+                            "pausing it until ${SystemInfo.time(now + UNRELATED_PAUSE_MS)}",
                     )
-                    if (guess) st.copy(unrelated = 0, rejected = (st.rejected + game.name).distinct())
-                    else st.copy(unrelated = 0, pausedUntil = now + UNRELATED_PAUSE_MS, pauseReason = "Twitch didn't count it on ${game.name}")
+                    st.copy(unrelated = 0, pausedUntil = now + UNRELATED_PAUSE_MS, pauseReason = "Twitch didn't count it on ${game.name}")
                 }
                 else -> {
                     stillDue = true

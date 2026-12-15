@@ -181,7 +181,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
                 "Twitch rewards" to prefs.rewardCampaigns.filter { RewardWatch.active(it, now) }.joinToString("; ") { r ->
                     val st = prefs.rewardProgress[r.id]
                     "${r.name} (groups ${r.watchGroups.joinToString { "${it.id.take(8)}… ${it.minutes} min" }}) → " +
-                        (RewardWatch.gameFor(r, prefs.watchedGames, prefs.rewardGames, st)?.name ?: "no game") +
+                        (RewardWatch.gameFor(r, prefs.watchedGames, prefs.rewardGames)?.name ?: "not mined (suggested ${RewardWatch.suggest(r, prefs.watchedGames, st) ?: "none"})") +
                         (st?.let { " · session ${it.minutes}/${it.required}, today ${it.todayMinutes(now)} min, at ${SystemInfo.time(it.seenAt)}" + (if (it.pausedUntil > now) " · paused until ${SystemInfo.time(it.pausedUntil)} (${it.pauseReason})" else "") + " · days done ${it.doneDays.size}" } ?: "")
                 }.ifEmpty { "none" },
                 "Credited while not watched here (mined elsewhere?)" to (creditedElsewhere ?: "not seen"),

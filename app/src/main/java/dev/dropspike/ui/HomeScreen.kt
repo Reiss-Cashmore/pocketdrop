@@ -591,7 +591,7 @@ private fun RewardsHeader(rewards: List<RewardCampaign>, expanded: Boolean, onTo
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text("Rewards Twitch gives for watch time; the miner gives a watched game's ones their time each day", style = MaterialTheme.typography.labelSmall, color = scheme.outline)
+                Text("Rewards Twitch gives for watch time. They aren't mined until you pick the game to mine each one on", style = MaterialTheme.typography.labelSmall, color = scheme.outline)
             }
             Icon(
                 Icons.Default.KeyboardArrowDown,
@@ -621,8 +621,10 @@ private fun RewardCard(
     var choices by remember { mutableStateOf(0) }
     val overrides = remember(choices, tick) { prefs.rewardGames }
     val progress = remember(choices, tick) { prefs.rewardProgress[r.id] }
-    val target = remember(r.id, watched, overrides, progress) { RewardWatch.gameFor(r, watched, overrides, progress) }
-    val guess = RewardWatch.isGuess(r, overrides, progress)
+    val target = remember(r.id, watched, overrides) { RewardWatch.gameFor(r, watched, overrides) }
+    val suggested = remember(r.id, watched, progress) { RewardWatch.suggest(r, watched, progress) }
+    val choicesInOrder = remember(watched, suggested) { RewardWatch.pickerOrder(watched, suggested) }
+    val suggestedWatched = choicesInOrder.firstOrNull()?.takeIf { suggested != null && it.name == suggested }
     var menu by remember { mutableStateOf(false) }
     val url = r.url ?: "https://www.twitch.tv/drops/campaigns"
     val game = remember(r.id) { WatchedGame("", r.game.ifEmpty { r.brand.ifEmpty { r.name } }, r.gameSlug ?: slugOf(r.game)) }
@@ -660,28 +662,42 @@ private fun RewardCard(
                     val unopened = (progress?.pausedUntil ?: 0) > now && progress?.pauseReason == dev.dropspike.service.RewardWatch.NEEDS_OPENING
                     Text(
                         when {
-                            target == null -> "Not mined: pick the game it counts for"
+                            target == null -> "Not mined" + (suggested?.let { ". Probably counts on $it: pick it below to mine it" } ?: ": pick the game to mine it on")
                             unopened -> "Watched ${progress!!.minutes}/${progress.required} min, but Twitch hasn't unlocked it: tap to open it on Twitch"
                             (progress?.pausedUntil ?: 0) > now ->
                                 "${progress!!.pauseReason.replaceFirstChar { it.uppercase() }} · checks again at ${dev.dropspike.data.SystemInfo.time(progress.pausedUntil)}"
                             seen != null -> "Twitch: ${seen.todayMinutes()}/${seen.required} min today on ${target.name}"
-                            guess -> "Trying ${target.name}; waiting for Twitch to confirm it counts"
                             else -> "Mining ${target.name} for it; waiting for Twitch's count"
                         } + (if (days > 0) " · done on $days day${if (days == 1) "" else "s"}" else ""),
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (target == null || unopened) scheme.error else scheme.primary,
+                        color = if (unopened) scheme.error else if (target == null) scheme.onSurfaceVariant else scheme.primary,
                     )
                     Box {
                         androidx.compose.material3.TextButton(onClick = { menu = true }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 0.dp)) {
-                            Text("Counts for: ${target?.name ?: "none"}", style = MaterialTheme.typography.labelMedium)
+                            Text(if (target != null) "Mine it on: ${target.name}" else "Choose a game to mine it on", style = MaterialTheme.typography.labelMedium)
                             Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(18.dp))
                         }
                         androidx.compose.material3.DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            watched.forEach { g ->
+                            if (suggested != null && suggestedWatched == null) {
+                                // Twitch names a game that isn't on the watch list: say so rather than hide it.
                                 androidx.compose.material3.DropdownMenuItem(
-                                    text = { Text(g.name) },
+                                    text = { Text("$suggested (suggested): add it to your games first", color = scheme.onSurfaceVariant) },
+                                    onClick = {},
+                                    enabled = false,
+                                )
+                            }
+                            choicesInOrder.forEach { g ->
+                                val top = g === suggestedWatched
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(g.name + if (g.name == target?.name) " ✓" else "")
+                                            if (top) Text("Suggested match", style = MaterialTheme.typography.labelSmall, color = scheme.primary)
+                                        }
+                                    },
                                     onClick = { menu = false; onPick(g.name); choices++ },
                                 )
+                                if (top && choicesInOrder.size > 1) androidx.compose.material3.HorizontalDivider()
                             }
                             androidx.compose.material3.DropdownMenuItem(
                                 text = { Text("None (don't mine)") },
