@@ -130,15 +130,15 @@ fun GamesScreen(vm: MainViewModel, onManage: () -> Unit) {
         item {
             ScreenHeader("Games", "Mined first, top to bottom") {
                 AccountChip(vm, allowAll = false, onManage = onManage)
-                Spacer(Modifier.width(8.dp))
-                if (accounts.size >= 2) {
-                    IconButton(onClick = { picking = true }) { Icon(Icons.Default.Add, "Add games") }
-                } else {
-                    FilledTonalButton(onClick = { picking = true }) {
-                        Icon(Icons.Default.Add, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Add")
-                    }
+            }
+        }
+        // The empty state has its own button; otherwise adding games gets a full-width button under the header.
+        if (state.watched.isNotEmpty()) {
+            item(key = "add-games") {
+                FilledTonalButton(onClick = { picking = true }, modifier = Modifier.fillMaxWidth().animateItem()) {
+                    Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add games")
                 }
             }
         }
