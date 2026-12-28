@@ -262,7 +262,7 @@ private fun WatchedRow(
                 val allEarned = Miner.allEarnedUntil(LocalAccount.current.prefs, game)
                 if (allEarned != null) {
                     Pill("All drops earned", scheme.secondaryContainer, scheme.onSecondaryContainer)
-                    Hint("Checking again ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(allEarned))}")
+                    Hint("Starts again when new drops appear")
                 } else if (notCounting != null) {
                     Box(
                         Modifier.clip(CircleShape).clickable(enabled = game.linkUrl != null) {
@@ -275,7 +275,7 @@ private fun WatchedRow(
                             scheme.onErrorContainer,
                         )
                     }
-                    Hint("Skipped until ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(notCounting))}")
+                    Hint("Skipped until ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(notCounting))}, or until new drops appear")
                 } else if (game.needsLink) {
                     Box(
                         Modifier.clip(CircleShape).clickable(enabled = game.linkUrl != null) {

@@ -45,7 +45,12 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
     private data class Target(val game: WatchedGame, val stream: LiveStream, val spadeUrl: String)
 
     /** One channel being watched, with its own credit bookkeeping. */
-    private class Slot(val target: Target, var lastMinutes: Int) {
+    private class Slot(
+        val target: Target,
+        var lastMinutes: Int,
+        /** Drop id → minutes when this channel was picked. */
+        val startMinutes: Map<String, Int> = emptyMap(),
+    ) {
         var withoutCredit = 0
         var onTarget = 0
         var credited = false
@@ -137,6 +142,21 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
     /** Game key → the last channel Twitch credited it on; some campaigns only count certain channels. */
     private val creditedOn = mutableMapOf<String, String>()
 
+    /**
+     * (Channel login, campaign id) → the campaign Twitch counted there instead of it. Campaigns normally
+     * count together on one channel; this is what was seen when they didn't. See ChannelPlanner.
+     */
+    private val countedInstead = mutableMapOf<Pair<String, String>, String>()
+
+    /** Drops known to be claimed that Twitch's live session may keep reporting (see alreadyClaimed). */
+    private val claimedDrops = mutableSetOf<String>()
+
+    /** Game key → when a new campaign ended its skip, so a lower game being watched gives way. */
+    private val reopened = mutableMapOf<String, Long>()
+
+    /** When skipped games were last checked for new campaigns (see [recheckSkipped]). */
+    private var skippedCheckedAt = 0L
+
     /** Game key → the live session last read for it, kept across channel switches. */
     private val lastLive = mutableMapOf<String, DropSession>()
 
@@ -177,6 +197,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
                 "Minutes not counted (campaign not started)" to uncounted.entries.joinToString { "${it.key} ${it.value}" }.ifEmpty { "none" },
                 "All drops earned (skipped)" to prefs.allEarned.filterValues { it > now }.entries.joinToString { "${it.key} until ${SystemInfo.time(it.value)}" }.ifEmpty { "none" },
                 "Twitch not counting (skipped)" to prefs.notCounting.filterValues { it > now }.entries.joinToString { "${it.key} until ${SystemInfo.time(it.value)}" }.ifEmpty { "none" },
+                "Campaigns not counted alongside another" to countedInstead.entries.joinToString { (k, other) -> "${k.second.take(8)}… on ${k.first} (${other.take(8)}… counted instead)" }.ifEmpty { "none" },
                 "Claims attempted" to claimAttempts.entries.joinToString { "${it.key.take(8)}… at ${SystemInfo.time(it.value)}" }.ifEmpty { "none" },
                 "Twitch rewards" to prefs.rewardCampaigns.filter { RewardWatch.active(it, now) }.joinToString("; ") { r ->
                     val st = prefs.rewardProgress[r.id]
@@ -219,6 +240,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         DiagLog.i("miner: inventory ${campaigns.size} campaigns ($channelCampaigns with sub drops), $openCount open drops, $doneUnclaimed finished-unclaimed")
         claimFinished(campaigns)
         forgetNotCounting(campaigns)
+        recheckSkipped(campaigns)
 
         // Credit check per channel: did the game's unclaimed minutes go up since the last reading?
         for (slot in slots.toList()) {
@@ -235,7 +257,8 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             val taken = slots.map { key(it.target.game) }.toSet()
             val t = select(campaigns, exclude = taken) ?: break
             val rewardOnly = !hasOpenDrops(campaigns, t.game) && RewardWatch.due(prefs).any { key(it.game) == key(t.game) }
-            slots += Slot(t, lastMinutes = gameMinutes(campaigns, t.game)).apply {
+            val startMinutes = openFor(t.game, campaigns).flatMap { it.drops }.associate { it.id to it.minutes }
+            slots += Slot(t, lastMinutes = gameMinutes(campaigns, t.game), startMinutes = startMinutes).apply {
                 live = lastLive[key(t.game)]
                 forDrops = !rewardOnly
             }
@@ -369,7 +392,11 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         val session = if (started) null else runCatching { api.currentDrop(t.stream.channelId) }
         // A Twitch reward campaign's group (e.g. GTA VI's daily hour) isn't a drop: RewardWatch handles it.
         val rewardGroupIds = prefs.rewardCampaigns.flatMap { r -> r.groups.map { it.id } }.toSet()
-        val live = session?.getOrNull()?.takeIf { it.required > 0 && it.dropId !in rewardGroupIds && t.game.matches("", it.gameName ?: t.game.name) }
+        val reading = session?.getOrNull()?.takeIf { it.required > 0 && it.dropId !in rewardGroupIds && t.game.matches("", it.gameName ?: t.game.name) }
+        // Twitch can keep reporting a drop that was claimed long ago (Tarkov, Dec 2026: 602/15). That is
+        // neither credit nor something to claim: go by the game's campaigns instead.
+        val leftover = reading != null && reading.minutes >= reading.required && alreadyClaimed(t.game, reading.dropId, t.stream)
+        val live = reading.takeUnless { leftover }
         val previous = slot.live
         val liveCredited = live != null && (previous?.let { it.dropId != live.dropId || live.minutes > it.minutes } ?: false)
         slot.live = live
@@ -407,15 +434,41 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             val claimed = claimLive(t.game, live.dropId, t.stream)
             // Twitch keeps counting a finished drop until it's claimed (The Witcher 3, Oct 2026: 383/180),
             // and nothing else counts meanwhile. If it can't be claimed from here, stop watching for it.
-            if (!claimed && live.minutes >= live.required + FINISHED_GRACE_MIN) {
+            if (!claimed && live.dropId !in claimedDrops && live.minutes >= live.required + FINISHED_GRACE_MIN) {
+                // Another campaign of the game may still count (Tarkov, Dec 2026: the session stayed on one
+                // campaign's finished drop while the next one was credited), so don't skip the game for it.
+                gameDetails(t.game)
+                val others = openFor(t.game, campaigns).filter { c -> c.drops.none { it.id == live.dropId } }
+                if (others.isNotEmpty()) {
+                    claimedDrops += live.dropId
+                    slot.live = null
+                    lastLive.remove(key(t.game))
+                    DiagLog.w(
+                        "miner: ${t.game.name} drop ${live.dropId.take(8)}… is finished (${live.minutes}/${live.required}) but couldn't be claimed from here; " +
+                            "claim it at twitch.tv/drops/inventory. Carrying on with ${others.joinToString { it.name }}",
+                    )
+                    return "looking for a channel for the game's other drops"
+                }
                 val until = System.currentTimeMillis() + NOT_COUNTING_RETRY_MS
                 prefs.notCounting = prefs.notCounting + (key(t.game) to until)
+                sawCampaigns(t.game)
                 DiagLog.w(
                     "miner: ${t.game.name} drop ${live.dropId.take(8)}… is finished (${live.minutes}/${live.required}) but couldn't be claimed from here; " +
                         "claim it at twitch.tv/drops/inventory. Skipping the game until ${SystemInfo.time(until)}",
                 )
                 return "finished drop waiting to be claimed on Twitch"
             }
+        }
+        // What's left may only count on other channels, or nothing may be left at all.
+        if ((started || leftover) && RewardWatch.due(prefs).none { key(it.game) == key(t.game) }) {
+            if (leftover) gameDetails(t.game)
+            val open = openFor(t.game, campaigns)
+            val known = details[key(t.game)]?.second.orEmpty()
+            if (open.isEmpty() && known.isNotEmpty()) {
+                markAllEarned(t.game, known)
+                return "all drops earned"
+            }
+            if (open.isNotEmpty() && open.none { countsOn(it, t.stream.login) }) return "the drops left only count on other channels"
         }
         if (started && slot.withoutCredit == SESSION_CHECK_AT) {
             // Twitch can stop one minute short of a drop (Escape from Tarkov: 479/480 in Oct 2026, 59/60 for
@@ -431,7 +484,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             // Is Twitch still counting towards something else, e.g. a finished drop (the 4171/30 case)?
             val check = session ?: runCatching { api.currentDrop(t.stream.channelId) }
             DiagLog.i("miner: ${slot.withoutCredit} min without credit on ${t.stream.login}; Twitch current drop session: ${check.getOrNull() ?: check.exceptionOrNull()?.message ?: "none"}")
-            val s = check.getOrNull()
+            val s = check.getOrNull()?.takeUnless { it.stuck && t.game.matches("", it.gameName ?: t.game.name) && alreadyClaimed(t.game, it.dropId, t.stream) }
             val otherGame = s?.gameName?.let { !t.game.matches("", it) } == true
             // A long-finished drop of another game that Twitch never lets go of (Dec 2026: a Just Chatting
             // drop at 4499/20, reported on every channel while GRAIN ROT credited normally) says nothing
@@ -462,6 +515,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             }
             val until = System.currentTimeMillis() + NOT_COUNTING_RETRY_MS
             prefs.notCounting = prefs.notCounting + (key(t.game) to until)
+            sawCampaigns(t.game)
             val unlinked = known?.firstOrNull { openDrops(it).isNotEmpty() && !it.accountConnected }
             val link = unlinked?.linkUrl ?: prefs.watchedGames.firstOrNull { it.matches(t.game.id, t.game.name) }?.linkUrl
             DiagLog.w(
@@ -491,9 +545,9 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
                 }
             }
             // Everything for this game is earned (and it isn't just not started yet).
-            hasCampaign(campaigns, t.game) && !hasOpenDrops(campaigns, t.game) && live == null -> "all drops earned"
+            hasCampaign(campaigns, t.game) && openFor(t.game, campaigns).isEmpty() && live == null -> "all drops earned"
             // Re-check the pick periodically: the channel may have gone offline or changed game.
-            slot.onTarget >= 30 -> "periodic re-check"
+            slot.onTarget >= 30 -> "periodic re-check".also { noteCountedTogether(slot, campaigns) }
             else -> null
         }
     }
@@ -507,7 +561,9 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         val now = System.currentTimeMillis()
         val order = prefs.watchedGames
         val mine = order.indexOfFirst { key(it) == key(slot.target.game) }.let { if (it < 0) order.size else it }
-        val back = order.take(mine).firstOrNull { g -> cooldown[key(g)]?.let { it in slot.since..now } == true } ?: return null
+        val back = order.take(mine).firstOrNull { g ->
+            listOfNotNull(cooldown[key(g)], reopened[key(g)]).any { it in slot.since..now }
+        } ?: return null
         return "${back.name} is higher in your list and can be tried again"
     }
 
@@ -525,7 +581,22 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             DiagLog.i("miner: ${game.name} drop ${dropId.take(8)}… finished, but no campaign Twitch lists has it; claim it on Twitch")
             return false
         }
+        if (found.second.claimed) {
+            claimedDrops += dropId
+            return true
+        }
         return claimDirect(found.first, found.second)
+    }
+
+    /** Whether a finished drop the live session reports is one the account has already claimed. */
+    private suspend fun alreadyClaimed(game: WatchedGame, dropId: String, stream: LiveStream): Boolean {
+        if (dropId in claimedDrops) return true
+        fun find(list: List<InvCampaign>?) = list?.firstNotNullOfOrNull { c -> c.drops.firstOrNull { it.id == dropId } }
+        val drop = find(gameDetails(game)) ?: find(channelCampaigns(stream)) ?: return false
+        if (!drop.claimed) return false
+        claimedDrops += dropId
+        DiagLog.i("miner: ignoring Twitch's leftover session on ${game.name} · ${drop.name}: it's already claimed")
+        return true
     }
 
     /** Claims every finished, unclaimed drop in [known] (campaigns from gameDetails). */
@@ -556,6 +627,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         if (accepted) {
             ClaimLog.record(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED", prefs.key))
             details.remove(key(WatchedGame(c.gameId, c.gameName, "")))
+            channelDetails.clear() // they hold the same drops, as unclaimed
             discovered[c.id] = c.copy(drops = c.drops.map { if (it.id == d.id) it.copy(claimed = true) else it })
         }
         return accepted
@@ -668,6 +740,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         val now = System.currentTimeMillis()
         val until = minOf(known.maxOfOrNull { it.endsAtMs } ?: now, now + ALL_EARNED_RETRY_MS).coerceAtLeast(now + COOLDOWN_MS)
         prefs.allEarned = prefs.allEarned + (key(game) to until)
+        sawCampaigns(game, known)
         DiagLog.i("miner: every drop of ${game.name} is earned; skipping it until ${SystemInfo.time(until)}")
     }
 
@@ -689,11 +762,68 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         )
     }
 
+    /** Records which of [game]'s campaigns were known when it was skipped or tied to certain channels. */
+    private fun sawCampaigns(game: WatchedGame, known: List<InvCampaign> = details[key(game)]?.second.orEmpty()) {
+        val k = key(game)
+        val seen = prefs.seenCampaigns
+        val now = (seen[k].orEmpty() + known.map { it.id }).distinct()
+        if (seen[k] != now) prefs.seenCampaigns = seen + (k to now)
+    }
+
+    /**
+     * Looks for campaigns that appeared since a watched game was skipped (everything earned, or not
+     * counted) or tied to certain channels, and tries the game again at once when there is one. Dec 2026:
+     * Tarkov's day 2 started while the game was being skipped for hours, and neither the miner nor the
+     * wake check looked at it. One request covers every game.
+     */
+    private suspend fun recheckSkipped(campaigns: List<InvCampaign>) {
+        val now = System.currentTimeMillis()
+        if (now - skippedCheckedAt < SKIPPED_CHECK_MS) return
+        val skipped = (prefs.allEarned + prefs.notCounting).filterValues { it > now }.keys + prefs.channelOnly.filterValues { it.first > now }.keys
+        val games = prefs.watchedGames.filter { key(it) in skipped }
+        if (games.isEmpty()) return
+        skippedCheckedAt = now
+        if (!IntegrityRenewer.ensureFresh(context, prefs, api.defaultOrigin().url)) return
+        val active = runCatching { api.dashboard(useIntegrity = true).campaigns }
+            .onFailure { DiagLog.i("miner: checking skipped games for new drops failed: ${it.message}") }
+            .getOrNull()?.filter { it.status == "ACTIVE" && it.endsAtMs > now } ?: return
+        val seen = prefs.seenCampaigns
+        val updated = seen.toMutableMap()
+        for (game in games) {
+            val k = key(game)
+            val current = active.filter { game.matches(it.gameId, it.game) }
+            // Kept to what's active now, so each new campaign ends a skip once and old ones are forgotten.
+            updated[k] = current.map { it.id }
+            val fresh = current.filter { c -> c.id !in seen[k].orEmpty() && campaigns.none { it.id == c.id && openDrops(it).isEmpty() } }
+            if (fresh.isEmpty()) continue
+            DiagLog.i("miner: ${game.name} has new drops (${fresh.joinToString { it.name }}); trying it again")
+            prefs.allEarned = prefs.allEarned - k
+            prefs.notCounting = prefs.notCounting - k
+            prefs.channelOnly = prefs.channelOnly - k
+            details.remove(k)
+            uncounted.remove(k)
+            reopened[k] = now
+        }
+        if (updated != seen) prefs.seenCampaigns = updated
+        DiagLog.i("miner: checked ${games.size} skipped game(s) for new drops: ${games.joinToString { it.name }}")
+    }
+
     /** Is anything minable right now? Used by the background wake check; sends nothing. */
     suspend fun hasWork(): String? {
         val campaigns = api.inventoryCampaigns()
+        recheckSkipped(campaigns)
+        var canAsk = true
         for (game in candidates(campaigns)) {
             val forReward = RewardWatch.due(prefs).any { key(it.game) == key(game) }
+            // Ask Twitch about campaigns the inventory doesn't list when they decide the answer: the game was
+            // just given another try, or what the inventory has is earned or tied to certain channels.
+            val anywhere = campaigns.any { game.matches(it.gameId, it.gameName) && it.allowedLogins.isEmpty() && openDrops(it).isNotEmpty() }
+            if (canAsk && !anywhere && (key(game) in reopened || hasCampaign(campaigns, game))) canAsk = gameDetails(game) != null
+            val known = details[key(game)]?.second.orEmpty()
+            if (!forReward && openFor(game, campaigns).isEmpty() && (known.isNotEmpty() || hasCampaign(campaigns, game))) {
+                if (known.isNotEmpty() && known.none { c -> c.drops.any { it.done && !it.claimed } }) markAllEarned(game, known)
+                continue
+            }
             val stream = runCatching { streamFor(game, campaigns, forReward, probe = false) }.getOrNull() ?: continue
             return "${game.name} is live on ${stream.login}"
         }
@@ -704,9 +834,10 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
     private fun candidates(campaigns: List<InvCampaign>): List<WatchedGame> {
         val now = System.currentTimeMillis()
         val watched = prefs.watchedGames.filter {
-            // A watched game is worth trying unless its campaigns are in the inventory and fully earned,
+            // A watched game is worth trying unless its campaigns are in the inventory and fully earned
+            // (and Twitch, once asked, lists no others),
             // or (with "mine unlinked" off) none of its campaigns can be claimed without a linked account.
-            (!hasCampaign(campaigns, it) || hasOpenDrops(campaigns, it)) &&
+            (!hasCampaign(campaigns, it) || openFor(it, campaigns).isNotEmpty() || key(it) !in details) &&
                 (prefs.mineUnlinked || !(it.needsLink && !hasCampaign(campaigns, it)))
         }
         val inProgress = if (prefs.onlyWatched) emptyList() else campaigns
@@ -759,17 +890,21 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         if (rewardDue.isNotEmpty()) DiagLog.i("miner: Twitch rewards to watch for: ${rewardDue.joinToString { "${it.reward.name} → ${it.game.name}" + (it.state?.takeIf { s -> s.required > 0 }?.let { s -> " (last seen ${s.minutes}/${s.required} min)" } ?: "") }}")
         for (game in list) {
             val forReward = rewardDue.any { key(it.game) == key(game) }
-            // Nothing open in the inventory: it may be not started, fully claimed (gone from the
-            // inventory), finished but unclaimed, or only open on certain channels. Ask Twitch.
-            if (!forReward && !hasOpenDrops(campaigns, game)) {
+            // The inventory only lists campaigns that have started on the account, so ask Twitch for the
+            // rest: with something open, there may be more drops that count on certain channels; with
+            // nothing open, it may be not started, fully claimed or finished but unclaimed.
+            val started = hasOpenDrops(campaigns, game)
+            if (!forReward || started) {
                 val known = gameDetails(game)
-                if (known != null) {
+                if (known != null && !started) {
                     claimDetails(known)
                     if (known.isNotEmpty() && known.none { openDrops(it).isNotEmpty() }) {
                         markAllEarned(game, known)
                         continue
                     }
                 }
+                // Everything the inventory has is earned, and no other campaign is known.
+                if (!forReward && hasCampaign(campaigns, game) && openFor(game, campaigns).isEmpty()) continue
             }
             val stream = runCatching { streamFor(game, campaigns, forReward) }.getOrElse {
                 DiagLog.i("miner: channel search for ${game.name} failed: ${it.message}")
@@ -797,50 +932,120 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             ?.also { DiagLog.i("miner: ${game.name}: no channel for its drops, watching ${it.login} for its Twitch reward") }
     }
 
+    /**
+     * [game]'s campaigns with something left to watch for: the inventory's, plus those only [gameDetails]
+     * knows (not started on the account yet, e.g. Once Human's streamer-only ones).
+     */
+    private fun openFor(game: WatchedGame, campaigns: List<InvCampaign>): List<InvCampaign> {
+        val inventory = campaigns.filter { game.matches(it.gameId, it.gameName) }
+        val have = inventory.map { it.id }.toSet()
+        val others = details[key(game)]?.second.orEmpty()
+            .filter { it.id !in have && rewardFor(it) == null && (prefs.mineUnlinked || it.accountConnected) }
+        return (inventory + others).filter { openDrops(it).isNotEmpty() }
+    }
+
+    private fun countsOn(c: InvCampaign, login: String) =
+        c.allowedLogins.isEmpty() || c.allowedLogins.any { it.equals(login, ignoreCase = true) }
+
+    /**
+     * After half an hour on a channel that should count towards several of the game's campaigns: did they
+     * all move? If only some did, Twitch counts them one at a time there, and the next pick allows for it.
+     */
+    private fun noteCountedTogether(slot: Slot, campaigns: List<InvCampaign>) {
+        val login = slot.target.stream.login.lowercase()
+        val here = openFor(slot.target.game, campaigns).filter { c -> countsOn(c, login) && c.drops.all { it.id in slot.startMinutes } }
+        if (here.size < 2) return
+        val gained = here.associateWith { c -> c.drops.maxOf { it.minutes - slot.startMinutes.getValue(it.id) } }
+        val counted = here.filter { gained.getValue(it) > 0 }
+        val best = counted.maxByOrNull { gained.getValue(it) } ?: return
+        if (gained.getValue(best) < COUNTED_MIN) return
+        counted.forEach { countedInstead.remove(login to it.id) }
+        val missed = here - counted.toSet()
+        missed.forEach { countedInstead[login to it.id] = best.id }
+        DiagLog.i(
+            "miner: in ${slot.onTarget} min on $login Twitch counted ${counted.joinToString { "${it.name} (${it.id.take(8)}…) +${gained.getValue(it)}" }}" +
+                if (missed.isEmpty()) "" else ", but not ${missed.joinToString { "${it.name} (${it.id.take(8)}…)" }}",
+        )
+    }
+
+    /** The first of [logins] (at most 15 are asked) that is live and playing [game]. */
+    private suspend fun firstLive(game: WatchedGame, logins: List<String>): LiveStream? {
+        for (login in logins.filter(::usable).take(15)) {
+            val s = runCatching { api.streamInfo(login) }.getOrNull() ?: continue
+            if (game.matches(s.gameId, s.gameName)) return s
+            DiagLog.i("miner: ${game.name}: $login is live but playing ${s.gameName}")
+        }
+        return null
+    }
+
+    /** The best live channel for [game]'s unfinished campaigns, by [ChannelPlanner]'s rules. */
+    private suspend fun bestStream(game: WatchedGame, open: List<InvCampaign>): LiveStream? {
+        val tied = open.filter { it.allowedLogins.isNotEmpty() }
+        // A long list of allowed channels (Tarkov, Dec 2026: 953) is mostly offline, so look for them among
+        // the game's live drops-enabled channels first, and ask one by one only when none is there.
+        val directory = runCatching { api.liveStreams(game, limit = if (tied.isEmpty()) 20 else 100) }
+            .onFailure { DiagLog.i("miner: ${game.name}: reading its live channels failed: ${it.message}") }
+            .getOrDefault(emptyList())
+            .filter { usable(it.login) }
+        DiagLog.i("miner: ${game.name} (slug ${game.slug}): ${directory.size} live drops-enabled channel(s)${directory.take(3).joinToString(prefix = if (directory.isEmpty()) "" else ": ") { "${it.login}/${it.viewers}" }}")
+        // Escape from Tarkov (Oct 2026) counted on mrs_boocifer but stayed 0/0 on realkraftyy: between
+        // channels that count towards the same campaigns, go back to the one that last counted.
+        val last = creditedOn[key(game)]?.takeIf(::usable)?.let { login ->
+            directory.firstOrNull { it.login.equals(login, ignoreCase = true) } ?: firstLive(game, listOf(login))
+        }
+        val listed = (listOfNotNull(last) + directory).distinctBy { it.login.lowercase() }
+        val asked = tied.filter { c -> listed.none { countsOn(c, it.login) } }.mapNotNull { c ->
+            DiagLog.i("miner: ${game.name}: ${c.name} only counts on ${c.allowedLogins.size} channel(s), checking ${c.allowedLogins.filter(::usable).take(15).joinToString()}")
+            firstLive(game, c.allowedLogins)
+        }
+        val streams = (listed + asked).distinctBy { it.login.lowercase() }
+        val options = streams.map { s -> ChannelPlanner.Option(s.login, dropsEnabled = listed.any { it.login == s.login }) }
+        val goals = open.map { c ->
+            val left = openDrops(c)
+            // Drops that only start once an earlier one is claimed come on top.
+            val later = c.drops.filter { !it.claimed && !it.done && !it.preconditionsMet && it.required > 0 }.sumOf { it.required - it.minutes }
+            ChannelPlanner.Goal(
+                id = c.id,
+                only = c.allowedLogins.map { it.lowercase() }.toSet(),
+                next = left.minOf { it.required - it.minutes },
+                remaining = left.maxOf { it.required - it.minutes } + later,
+                endsAtMs = c.endsAtMs,
+            )
+        }
+        val pick = ChannelPlanner.pick(options, goals, System.currentTimeMillis(), countedInstead) ?: return null
+        if (open.size > 1) {
+            val counts = ChannelPlanner.covers(pick, goals, countedInstead).map { it.id }.toSet()
+            DiagLog.i("miner: ${game.name}: ${pick.login} counts towards ${counts.size} of ${open.size} unfinished campaigns: ${open.filter { it.id in counts }.joinToString { "${it.name} (${it.id.take(8)}…)" }}")
+        }
+        return streams.first { it.login == pick.login }
+    }
+
     private suspend fun findStream(game: WatchedGame, campaigns: List<InvCampaign>, probe: Boolean = true): LiveStream? {
-        // If an in-progress campaign for this game only counts certain channels, use one of those.
-        // Campaigns missing from the inventory come from gameDetails, e.g. Once Human's streamer-only ones.
-        val open = campaigns.filter { game.matches(it.gameId, it.gameName) && openDrops(it).isNotEmpty() }
-            .ifEmpty { details[key(game)]?.second.orEmpty().filter { openDrops(it).isNotEmpty() } }
+        val open = openFor(game, campaigns)
         val k = key(game)
-        val now = System.currentTimeMillis()
-        val acl = if (open.isEmpty()) {
-            // Nothing cached (e.g. the wake check's fresh miner): use the restriction seen last time.
-            prefs.channelOnly[k]?.takeIf { it.first > now }?.second.orEmpty()
-        } else {
+        if (open.isNotEmpty()) {
+            // Remember when what's left only counts on certain channels, for the wake check's fresh miner.
             val list = if (open.any { it.allowedLogins.isEmpty() }) emptyList() else open.flatMap { it.allowedLogins }.distinct()
             val stored = prefs.channelOnly
             if (list.isNotEmpty()) {
                 val until = open.minOf { it.endsAtMs }
                 if (stored[k] != until to list) prefs.channelOnly = stored + (k to (until to list))
+                sawCampaigns(game)
             } else if (k in stored) {
                 prefs.channelOnly = stored - k
             }
-            list
+            return bestStream(game, open)
         }
+        val acl = prefs.channelOnly[k]?.takeIf { it.first > System.currentTimeMillis() }?.second.orEmpty()
         if (acl.isNotEmpty()) {
-            // A long list (Tarkov, Dec 2026: 953 channels) is mostly offline, and only 15 are probed: first
-            // look for allowed channels among the game's live drops-enabled ones.
-            if (acl.size > 15) {
-                val allowed = acl.map { it.lowercase() }.toSet()
-                val live = runCatching { api.liveStreams(game, limit = 100) }.getOrNull().orEmpty()
-                    .filter { it.login.lowercase() in allowed && usable(it.login) && game.matches(it.gameId, it.gameName) }
-                if (live.isNotEmpty()) {
-                    DiagLog.i("miner: ${game.name}: ${live.size} of its ${acl.size} allowed channel(s) live in the directory: ${live.take(3).joinToString { "${it.login}/${it.viewers}" }}")
-                    return live.first()
-                }
-            }
-            DiagLog.i("miner: ${game.name}: campaign restricted to ${acl.size} channel(s), checking ${acl.filter(::usable).take(15).joinToString()}")
-            for (login in acl.filter(::usable).take(15)) {
-                val s = runCatching { api.streamInfo(login) }.getOrNull()
-                if (s == null) continue
-                if (game.matches(s.gameId, s.gameName)) return s
-                DiagLog.i("miner: ${game.name}: $login is live but playing ${s.gameName}")
-            }
-            return null
+            val allowed = acl.map { it.lowercase() }.toSet()
+            runCatching { api.liveStreams(game, limit = 100) }.getOrNull().orEmpty()
+                .firstOrNull { it.login.lowercase() in allowed && usable(it.login) }
+                ?.let { return it }
+            return firstLive(game, acl)
         }
-        // Escape from Tarkov (Oct 2026) counted on mrs_boocifer but stayed 0/0 on realkraftyy, and its
-        // campaign wasn't in the dashboard to say why: go back to the channel that last counted.
+        // Nothing is known about the game's campaigns (they can be missing from the dashboard too): go back
+        // to the channel that last counted.
         creditedOn[key(game)]?.takeIf(::usable)?.let { login ->
             val s = runCatching { api.streamInfo(login) }.getOrNull()
             if (s != null && game.matches(s.gameId, s.gameName)) return s
@@ -849,7 +1054,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         DiagLog.i("miner: ${game.name} (slug ${game.slug}): ${streams.size} live drops-enabled channel(s)${streams.take(3).joinToString(prefix = if (streams.isEmpty()) "" else ": ") { "${it.login}/${it.viewers}" }}")
         // Nothing about this game's campaigns is known (not in the inventory, not on the dashboard): ask a
         // few channels what they count towards and take one with an open watch campaign for the game.
-        if (probe && open.isEmpty() && streams.isNotEmpty()) {
+        if (probe && streams.isNotEmpty()) {
             var asked = 0
             for (s in streams.take(CHANNEL_PROBES)) {
                 val counts = channelCampaigns(s) ?: continue
@@ -944,6 +1149,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             }
             val status = result.getOrNull() ?: continue
             if (status != "ELIGIBLE_FOR_ALL" && status != "DROP_INSTANCE_ALREADY_CLAIMED") continue
+            details.remove(key(WatchedGame(c.gameId, c.gameName, "")))
             // Accepted. If this keeps happening without the drop becoming claimed, stop retrying
             // every 30 minutes and tell the user: Twitch won't deliver it from here.
             val attempts = (stuck[d.id]?.first ?: 0) + 1
@@ -988,6 +1194,8 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         private const val DETAILS_MAX_AGE_MS = 30 * 60 * 1000L
         private const val CHANNEL_PROBES = 4
         private const val FINISHED_GRACE_MIN = 10
+        private const val SKIPPED_CHECK_MS = 10 * 60 * 1000L
+        private const val COUNTED_MIN = 15
         private const val SESSION_CHECK_AT = 3
         private const val RECENT_WATCH_MS = 15 * 60 * 1000L
         private const val ELSEWHERE_LOG_MS = 60 * 60 * 1000L

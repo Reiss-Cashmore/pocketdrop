@@ -268,6 +268,19 @@ class Prefs(context: Context, val key: String, val settings: AppSettings) {
             }.toString())
         }
 
+    /**
+     * Campaigns already known for games in [notCounting], [allEarned] or [channelOnly]: game key → campaign
+     * ids. Any other active campaign is new, and ends the skip. See Miner.recheckSkipped.
+     */
+    var seenCampaigns: Map<String, List<String>>
+        get() = runCatching {
+            val o = JSONObject(sp.getString("seen_campaigns", null) ?: "{}")
+            o.keys().asSequence().associateWith { k -> o.getJSONArray(k).let { a -> List(a.length()) { a.getString(it) } } }
+        }.getOrDefault(emptyMap())
+        set(v) = sp.edit {
+            putString("seen_campaigns", JSONObject().apply { v.forEach { (k, ids) -> put(k, org.json.JSONArray(ids)) } }.toString())
+        }
+
     /** Sort order of the game picker (a GamePicker sort name). */
     var pickerSort: String
         get() = settings.pickerSort

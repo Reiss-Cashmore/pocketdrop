@@ -44,7 +44,7 @@ downloading any video. It can run all night on a locked phone.
 | 🎁 **Claims for you** | Finished drops are claimed within a minute, and they show up on the Rewards tab with their images. |
 | 📈 **Uptime you can see** | A minute-by-minute chart of what each minute achieved (credited, sent, failed, idle) over 1 h, 6 h or 24 h. |
 | 🔍 **Campaign details** | Tap any campaign to see every drop and its reward, time left, which channels count, and a link to connect your game account when Twitch needs one. |
-| 🧠 **Smart channel choice** | Honours channel allow-lists, skips campaigns whose game account isn't linked, and leaves a channel quickly when Twitch is stuck counting something else. |
+| 🧠 **Smart channel choice** | Honours channel allow-lists, picks the channel that counts towards the most of a game's unfinished campaigns, skips campaigns whose game account isn't linked, and leaves a channel quickly when Twitch is stuck counting something else. |
 | 🔋 **Your rules** | Mine only while charging or only on Wi‑Fi. Optionally watch two games at once (experimental). |
 | 🌗 **Looks at home** | Material 3 in a violet theme, with light, dark or system mode and optional wallpaper colours. The layout adapts to foldables and tablets. |
 | 🔒 **Private by design** | Signs in through Twitch's own page and keeps its tokens encrypted with a hardware-backed Android Keystore key. No analytics, no servers of its own. |
