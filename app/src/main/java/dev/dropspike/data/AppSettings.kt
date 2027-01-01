@@ -44,6 +44,11 @@ class AppSettings(context: Context) {
         get() = sp.getBoolean("only_wifi", false)
         set(v) = sp.edit { putBoolean("only_wifi", v) }
 
+    /** Show a notification when PocketDrop claims a drop or reward. */
+    var notifyClaims: Boolean
+        get() = sp.getBoolean("notify_claims", false)
+        set(v) = sp.edit { putBoolean("notify_claims", v) }
+
     /** App theme: "system", "light" or "dark". */
     var themeMode: String
         get() = sp.getString("theme_mode", null) ?: "system"

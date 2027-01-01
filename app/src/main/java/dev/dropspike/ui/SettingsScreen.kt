@@ -90,6 +90,20 @@ fun SettingsScreen(vm: MainViewModel) {
                 SettingRow("Only on Wi-Fi", "Pause mining on mobile data (it uses very little: no video is streamed)", icon = AppIcons.Wifi) {
                     Switch(checked = mining.onlyWifi, onCheckedChange = { haptics.tick(); vm.setOnlyWifi(it) })
                 }
+                SettingRow(
+                    "Reward notifications",
+                    if (mining.notifyClaims && !perms.notificationsOk) "Blocked: allow notifications above" else "Tell me when a drop or reward is claimed",
+                    icon = Icons.Default.Notifications,
+                ) {
+                    Switch(
+                        checked = mining.notifyClaims,
+                        onCheckedChange = {
+                            haptics.tick()
+                            if (it && !perms.notificationsOk) perms.requestNotifications()
+                            vm.setNotifyClaims(it)
+                        },
+                    )
+                }
             }
         }
         item {

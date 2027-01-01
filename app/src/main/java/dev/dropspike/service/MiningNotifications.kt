@@ -9,6 +9,7 @@ import androidx.core.app.NotificationManagerCompat
 import dev.dropspike.DropSpikeApp
 import dev.dropspike.R
 import dev.dropspike.data.Account
+import dev.dropspike.data.ClaimEntry
 import dev.dropspike.ui.MainActivity
 
 /**
@@ -54,6 +55,25 @@ object MiningNotifications {
             .setAutoCancel(true)
             .build()
         runCatching { NotificationManagerCompat.from(context).notify(id, n) }
+    }
+
+    /** Rewards just claimed on the account with local key [key]; off unless switched on in Settings. */
+    fun claimed(context: Context, key: String, claims: List<ClaimEntry>) {
+        val app = DropSpikeApp.instance
+        if (!app.settings.notifyClaims) return
+        val account = app.accounts.accounts.value.takeIf { it.size > 1 }?.firstOrNull { it.key == key }
+        val text = ClaimNotice.of(claims, account?.toString()) ?: return
+        val id = accountId(key, kind = 2)
+        val n = NotificationCompat.Builder(context, DropSpikeApp.CHANNEL_REWARDS)
+            .setSmallIcon(R.drawable.ic_stat_drop)
+            .setContentTitle(text.title)
+            .setContentText(text.lines.first())
+            .setStyle(NotificationCompat.InboxStyle().also { s -> text.lines.take(8).forEach { s.addLine(it) } })
+            .setContentIntent(openApp(context, key, requestCode = id))
+            .setAutoCancel(true)
+            .build()
+        // The tag keeps each notification separate, so a later claim doesn't replace an unread one.
+        runCatching { NotificationManagerCompat.from(context).notify("claim-${System.currentTimeMillis()}", id, n) }
     }
 
     fun clearSignInNeeded(context: Context, key: String) {

@@ -79,6 +79,7 @@ data class MiningSettings(
     val twoChannels: Boolean = false,
     val onlyCharging: Boolean = false,
     val onlyWifi: Boolean = false,
+    val notifyClaims: Boolean = false,
     val mineUnlinked: Boolean = true,
     /** This account's mining switch. */
     val enabled: Boolean = true,
@@ -464,6 +465,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             twoChannels = p?.twoChannels ?: false,
             onlyCharging = settings.onlyCharging,
             onlyWifi = settings.onlyWifi,
+            notifyClaims = settings.notifyClaims,
             mineUnlinked = p?.mineUnlinked ?: true,
             enabled = p?.miningEnabled ?: true,
             maxMining = settings.maxMining,
@@ -493,6 +495,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         settings.onlyWifi = on
         DiagLog.i("mining: only on Wi-Fi = $on")
         WakeWorker.schedule(getApplication())
+        _mining.value = loadMining()
+    }
+
+    fun setNotifyClaims(on: Boolean) {
+        settings.notifyClaims = on
+        DiagLog.i("notifications: reward claimed = $on")
         _mining.value = loadMining()
     }
 

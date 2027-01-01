@@ -55,11 +55,13 @@ object ClaimLog {
 
     fun forAccount(key: String) = _entries.value.filter { it.account == key }
 
+    /** Adds [entry]; false when this drop was already recorded for the account. */
     @Synchronized
-    fun record(entry: ClaimEntry) {
-        if (_entries.value.any { it.account == entry.account && it.game == entry.game && it.campaign == entry.campaign && it.drop == entry.drop }) return
+    fun record(entry: ClaimEntry): Boolean {
+        if (_entries.value.any { it.account == entry.account && it.game == entry.game && it.campaign == entry.campaign && it.drop == entry.drop }) return false
         runCatching { file.appendText(toJson(entry).toString() + "\n") }
         _entries.value = _entries.value + entry
+        return true
     }
 
     /** Migration: claims from before multi-account belong to the account that was signed in. */

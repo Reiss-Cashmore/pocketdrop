@@ -58,6 +58,7 @@ object ReportBuilder {
         kv("Background check", if (settings.wakeIntervalMin == 0) "off" else "every ${settings.wakeIntervalMin} min")
         kv("Only while charging", settings.onlyCharging)
         kv("Only on Wi-Fi", settings.onlyWifi)
+        kv("Notify when a reward is claimed", settings.notifyClaims)
         kv("Theme", settings.themeMode)
 
         section("Power, permissions, network")

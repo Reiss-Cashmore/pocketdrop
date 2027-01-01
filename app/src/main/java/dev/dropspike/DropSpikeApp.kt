@@ -47,11 +47,10 @@ class DropSpikeApp : Application() {
         applyNightMode(this, settings.themeMode)
         WakeWorker.schedule(this)
 
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_MINER,
-                getString(R.string.channel_miner),
-                NotificationManager.IMPORTANCE_LOW,
+        getSystemService(NotificationManager::class.java).createNotificationChannels(
+            listOf(
+                NotificationChannel(CHANNEL_MINER, getString(R.string.channel_miner), NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(CHANNEL_REWARDS, getString(R.string.channel_rewards), NotificationManager.IMPORTANCE_DEFAULT),
             ),
         )
     }
@@ -71,6 +70,7 @@ class DropSpikeApp : Application() {
 
     companion object {
         const val CHANNEL_MINER = "miner"
+        const val CHANNEL_REWARDS = "rewards"
         lateinit var instance: DropSpikeApp
             private set
     }

@@ -163,6 +163,15 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
     /** instanceId → when we last tried to claim it, so a failing claim isn't retried every minute. */
     private val claimAttempts = mutableMapOf<String, Long>()
 
+    /** A claim Twitch accepted, waiting for it to show as claimed. */
+    private class Accepted(val campaign: InvCampaign, val drop: InvDrop, val at: Long)
+
+    /** Drop id → accepted claim (see [confirmGone]). */
+    private val accepted = mutableMapOf<String, Accepted>()
+
+    /** Claims recorded during this tick, for the notification. */
+    private val newClaims = mutableListOf<ClaimEntry>()
+
     /** Consecutive ticks with nothing to mine (the service uses it to stop itself). */
     var idleTicks = 0
         private set
@@ -225,7 +234,21 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             .onFailure { DiagLog.i("miner: couldn't refresh Twitch reward campaigns: ${it.message}") }
     }
 
-    suspend fun tick(): Pair<MinuteStatus, String> {
+    suspend fun tick(): Pair<MinuteStatus, String> = try {
+        mine()
+    } finally {
+        if (newClaims.isNotEmpty()) {
+            MiningNotifications.claimed(context, prefs.key, newClaims.toList())
+            newClaims.clear()
+        }
+    }
+
+    /** Adds a claim to the rewards history, and to this minute's notification if it's new and [ours]. */
+    private fun recordClaim(entry: ClaimEntry, ours: Boolean = true) {
+        if (ClaimLog.record(entry) && ours) newClaims += entry
+    }
+
+    private suspend fun mine(): Pair<MinuteStatus, String> {
         refreshRewardsIfStale()
         val campaigns = try {
             api.inventoryCampaigns()
@@ -623,14 +646,14 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         val result = runCatching { api.claimDrop(d.instanceId ?: "$userId#${c.id}#${d.id}") }
         DiagLog.i("miner: claim ${c.gameName} · ${d.name} (not in the inventory) → ${result.getOrElse { it.message }}")
         val status = result.getOrNull() ?: return false
-        val accepted = status == "ELIGIBLE_FOR_ALL" || status == "DROP_INSTANCE_ALREADY_CLAIMED"
-        if (accepted) {
-            ClaimLog.record(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED", prefs.key))
+        val ok = status == "ELIGIBLE_FOR_ALL" || status == "DROP_INSTANCE_ALREADY_CLAIMED"
+        if (ok) {
+            recordClaim(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED", prefs.key), ours = status == "ELIGIBLE_FOR_ALL")
             details.remove(key(WatchedGame(c.gameId, c.gameName, "")))
             channelDetails.clear() // they hold the same drops, as unclaimed
             discovered[c.id] = c.copy(drops = c.drops.map { if (it.id == d.id) it.copy(claimed = true) else it })
         }
-        return accepted
+        return ok
     }
 
     /**
@@ -705,7 +728,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             val status = result.getOrNull() ?: continue
             // "Already claimed" can mean an earlier day's chest, so only a fresh claim counts.
             if (status == "ELIGIBLE_FOR_ALL") {
-                ClaimLog.record(ClaimEntry(now, r.game.ifEmpty { r.brand }, "", r.name, r.rewards.joinToString().ifEmpty { "Twitch reward" }, r.imageUrl, "CLAIMED", prefs.key))
+                recordClaim(ClaimEntry(now, r.game.ifEmpty { r.brand }, "", r.name, r.rewards.joinToString().ifEmpty { "Twitch reward" }, r.imageUrl, "CLAIMED", prefs.key))
                 return true
             }
         }
@@ -1111,11 +1134,12 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         // Twitch can answer ELIGIBLE_FOR_ALL and still never deliver the drop.
         for (c in campaigns) for (d in c.drops) {
             if (d.claimed && stuck.containsKey(d.id)) {
-                ClaimLog.record(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED", prefs.key))
+                recordClaim(ClaimEntry(now, c.gameName, c.gameId, c.name, d.name, d.imageUrl, "CLAIMED", prefs.key))
                 DiagLog.i("miner: ${c.gameName} · ${d.name} is now claimed")
                 stuck = stuck - d.id
             }
         }
+        confirmGone(present)
         stuck = stuck.filterKeys { it in present } // campaign ended or drop gone
 
         val finished = campaigns.flatMap { c -> c.drops.filter { it.done && !it.claimed && it.instanceId != null }.map { c to it } }
@@ -1155,6 +1179,7 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
             val attempts = (stuck[d.id]?.first ?: 0) + 1
             val next = if (attempts >= STUCK_AFTER) now + STUCK_RETRY_MS else 0L
             stuck = stuck + (d.id to (attempts to next))
+            accepted[d.id] = Accepted(c, d, now)
             if (attempts == STUCK_AFTER) {
                 DiagLog.w(
                     "miner: Twitch accepted the claim for ${c.gameName} · ${d.name} $attempts times but hasn't delivered it" +
@@ -1166,7 +1191,27 @@ class Miner(private val context: Context, private val prefs: Prefs, private val 
         prefs.stuckClaims = stuck
     }
 
+    /**
+     * Claiming a campaign's last drop takes the campaign out of the inventory, so that claim is never seen
+     * confirmed there. Ask the game's campaign list instead. [present] holds the inventory's drop ids.
+     */
+    private suspend fun confirmGone(present: Set<String>) {
+        val now = System.currentTimeMillis()
+        for ((id, a) in accepted.toMap()) {
+            if (id in present) continue
+            val c = a.campaign
+            val claimed = gameDetails(WatchedGame(c.gameId, c.gameName, c.gameSlug ?: slugOf(c.gameName)))
+                ?.any { known -> known.drops.any { it.id == id && it.claimed } } == true
+            if (claimed) {
+                recordClaim(ClaimEntry(a.at, c.gameName, c.gameId, c.name, a.drop.name, a.drop.imageUrl, "CLAIMED", prefs.key))
+                DiagLog.i("miner: ${c.gameName} · ${a.drop.name} is claimed (its campaign is finished)")
+            }
+            if (claimed || now - a.at > CONFIRM_MS) accepted.remove(id)
+        }
+    }
+
     companion object {
+        private const val CONFIRM_MS = 60 * 60 * 1000L
         private const val COOLDOWN_MS = 30 * 60 * 1000L
         private const val BAD_CHANNEL_MS = 2 * 60 * 60 * 1000L
         private const val REWARDS_REFRESH_MS = 60 * 60 * 1000L

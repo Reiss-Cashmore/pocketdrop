@@ -127,6 +127,7 @@ those once before installing a release, then sign in to Twitch again.
 | Games | Background check | 30 min when Auto mine is turned on (30 min, 1 h, 2 h or off) |
 | Settings → Mining | Only while charging | Off |
 | Settings → Mining | Only on Wi‑Fi | Off |
+| Settings → Mining | Reward notifications: one when a drop or reward is claimed | Off |
 | Settings → Mining | Watch two channels (experimental) | Off |
 | Settings → Appearance | Theme · wallpaper colours | System · off |
 
